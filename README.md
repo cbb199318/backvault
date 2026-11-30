@@ -88,6 +88,20 @@ docker compose up -d
 # 4. 浏览器访问 http://主机IP:5175，用 AUTH_USER/AUTH_PASS 登录
 ```
 
+不想用 compose，也可以直接拉镜像跑（`ghcr.io/cbb199318/backvault:latest`，公开可拉，无需登录）：
+
+```bash
+docker run -d --name backvault \
+  -p 5175:5175 \
+  -e AUTH_USER=admin -e AUTH_PASS='换成你的强密码' \
+  -v /要备份的目录:/src:ro \
+  -v ./data:/data \
+  ghcr.io/cbb199318/backvault:latest
+```
+
+> 镜像同时提供 `linux/amd64` 与 `linux/arm64`，`docker pull` 会自动挑对应架构。
+> `latest` 跟随 master；打 tag 发版时会额外推出版本号标签（如 `:0.5.4`），需要锁版本时用版本号。
+
 想自己构建镜像（离线环境 / 改过代码）：
 
 ```bash
