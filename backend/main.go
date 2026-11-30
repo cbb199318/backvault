@@ -22,12 +22,10 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -162,32 +160,31 @@ func envAuthorizedPaths() []string {
 }
 
 // ------------------------------------------------------------------
-// 授权目录热更新
+// 授权目录：只认启动时的环境变量快照
 //
-// 平台把授权目录持久化在 appcenter 库的 app_authorization_path 表里，但只在
-// 「启动应用」那一刻快照成环境变量 TRIM_DATA_ACCESSIBLE_PATHS，所以过去改完
-// 授权必须重启应用才生效。
+// 平台把授权目录持久化在 appcenter 库的 app_authorization_path 表里，并在
+// 「启动应用」那一刻快照成环境变量 TRIM_DATA_ACCESSIBLE_PATHS。
 //
-// 这里改成：后台每隔几秒只读查一次那张表（应用以 root 运行，postgres 的
-// peer 认证免密，psql 走 unix socket），把结果放进内存缓存，newScope 优先用
-// 缓存。于是管理员在应用中心改完授权，最迟一个轮询周期就生效，无需重启。
+// 曾经试过绕开快照、直接 psql 查那张表做热更新，结论是**第三方应用不可能做到**：
+// postgres 的 unix socket 是 `srw-rw---- postgres:postgres`，ACL 只放
+// `group:OfficialAppUsers`，而 run-as: package 的第三方应用用户只属于
+// AppUsers(901)，连上去必然 EACCES；appcenter-cli 同样对包用户拒绝
+// （/run/trim_app_cgi/rpcbroker permission denied），安装目录的 config 里也没有
+// 授权清单。日志里那些「授权目录查询成功」全部来自手工以 root 跑二进制的调试时段。
 //
-// 安全边界不变：
-//  · 只发一条固定 SELECT，应用名做白名单校验，不接受任何外部输入拼接；
-//  · 查询失败 / 查不到（Docker 等非 fpk 形态）时回退到启动快照，功能不退化；
+// 所以现在的模型是：
+//  · 授权目录 = 启动快照（envAuthorizedPaths），拿不到就是空；
+//  · **可见范围的实际裁决权在文件系统**——fnOS 的 trimacl 已经按授权放行了目录，
+//    应用只需要 stat 一遍就知道能不能进（见 probeVolumes）；
 //  · 拿不到授权列表时退回「本人家目录」，绝不因为读不到就放大到更宽的范围。
+//
+// 管理员改完授权 → 平台改的是文件系统 ACL → 界面点「重新检测」重新 stat 即生效，
+// 不需要重启应用。
 // ------------------------------------------------------------------
 
-var (
-	scopeMu      sync.RWMutex
-	scopeCache   []string // 最近一次成功查到的授权目录
-	scopeLoaded  bool     // 是否成功查过至少一次（成功查到空列表也算）
-	scopeSyncAt  time.Time
-	scopeLastErr string
+// authorizedPaths 当前生效的授权目录 = 平台启动时注入的环境变量快照。
+func authorizedPaths() []string { return envAuthorizedPaths() }
 
-	// 允许的应用名：写进 SQL 前必须先过这道校验，杜绝拼接注入
-	appNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-)
 
 // appName 当前应用名，由平台注入（TRIM_APPNAME），缺省用包名
 func appName() string {
@@ -197,161 +194,14 @@ func appName() string {
 	return "encbackup"
 }
 
-// psqlBinary 定位系统自带的 psql（不同飞牛版本 postgres 主版本号可能不同）
-func psqlBinary() string {
-	if cands, err := filepath.Glob("/usr/lib/postgresql/*/bin/psql"); err == nil && len(cands) > 0 {
-		sort.Strings(cands)
-		return cands[len(cands)-1]
-	}
-	if cands, err := filepath.Glob("/usr/pgsql-*/bin/psql"); err == nil && len(cands) > 0 {
-		sort.Strings(cands)
-		return cands[len(cands)-1]
-	}
-	if p, err := exec.LookPath("psql"); err == nil {
-		return p
-	}
-	return ""
-}
-
-// queryAuthorizedPaths 只读查询平台授权目录表
-func queryAuthorizedPaths() ([]string, error) {
-	name := appName()
-	if !appNamePattern.MatchString(name) {
-		return nil, errors.New("应用名不合法")
-	}
-	psql := psqlBinary()
-	if psql == "" {
-		return nil, errors.New("未找到 psql")
-	}
-	// 只查「应用级」授权（应用设置 → 授权目录 里勾选的那些）。
-	// 用户级授权表 app_user_authorization_path 是「允许用户自行授权」用的，
-	// 与本应用「只见自己家目录」的隔离模型不冲突，这里不参与判定。
-	sql := fmt.Sprintf(`select distinct p.path from app_authorization_path p `+
-		`join app a on a.id = p.app_id where a.app_name = '%s'`, name)
-	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, psql, "-U", "postgres", "-d", "appcenter", "-tAc", sql)
-	cmd.Env = append(os.Environ(), "PGOPTIONS=-c statement_timeout=4000")
-	out, err := cmd.Output()
-	if err != nil {
-		msg := err.Error()
-		if ee, ok := err.(*exec.ExitError); ok {
-			if s := strings.TrimSpace(string(ee.Stderr)); s != "" {
-				msg = s
-			}
-		}
-		return nil, errors.New(msg)
-	}
-	var paths []string
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || !filepath.IsAbs(line) {
-			continue
-		}
-		paths = append(paths, filepath.Clean(line))
-	}
-	return paths, nil
-}
-
-// refreshAuthorizedPaths 查一次并更新缓存，返回是否发生变化
-func refreshAuthorizedPaths() (bool, error) {
-	paths, err := queryAuthorizedPaths()
-	scopeMu.Lock()
-	defer scopeMu.Unlock()
-	if err != nil {
-		// 保留上一次成功的结果，只记录错误，避免瞬时失败把权限放大
-		scopeLastErr = err.Error()
-		return false, err
-	}
-	changed := !scopeLoaded || !sameStrings(scopeCache, paths)
-	scopeCache, scopeLoaded, scopeSyncAt, scopeLastErr = paths, true, time.Now(), ""
-	return changed, nil
-}
-
-func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// authorizedPaths 当前生效的授权目录：优先用热更新缓存，回退启动快照
-func authorizedPaths() []string {
-	scopeMu.RLock()
-	loaded, cached := scopeLoaded, scopeCache
-	scopeMu.RUnlock()
-	if loaded {
-		return append([]string(nil), cached...)
-	}
-	return envAuthorizedPaths()
-}
-
-// 诊断用：是否已从平台实时读到授权目录 / 最后一次同步时间 / 最近一次错误
-func authLive() bool {
-	scopeMu.RLock()
-	defer scopeMu.RUnlock()
-	return scopeLoaded
-}
-
-func authSyncedAt() string {
-	scopeMu.RLock()
-	defer scopeMu.RUnlock()
-	if scopeSyncAt.IsZero() {
-		return ""
-	}
-	return scopeSyncAt.Format(time.RFC3339)
-}
-
-func authErrText() string {
-	scopeMu.RLock()
-	defer scopeMu.RUnlock()
-	return scopeLastErr
-}
-
-// authWatcher 后台盯着授权表，改完授权不用重启应用
-func authWatcher() {
-	const interval = 8 * time.Second
-	var lastErr string
-	tick := func() {
-		changed, err := refreshAuthorizedPaths()
-		if err != nil {
-			// 同样的错误只记一次，避免刷爆日志
-			if err.Error() != lastErr {
-				lastErr = err.Error()
-				log.Printf("[scope] 授权目录查询失败（继续沿用上一次结果）：%v", err)
-			}
-			return
-		}
-		lastErr = ""
-		if changed {
-			scopeMu.RLock()
-			cur := append([]string(nil), scopeCache...)
-			scopeMu.RUnlock()
-			log.Printf("[scope] 授权目录已更新：%v", cur)
-			// 授权变了，卷的可见性可能也变了，下一轮重新探测并重新记日志
-			invalidateVolumes()
-		}
-	}
-	tick()
-	for {
-		time.Sleep(interval)
-		tick()
-	}
-}
-
 // ── 存储空间探测 ────────────────────────────────────────────────────────────
 //
 // issue #3：多存储空间的机器上「存储空间2」整个不见，既没有提示也没有日志。
 // 根因是原先的 homeDirsFor() 只认 os.Stat 成功的卷，被 ACL 挡住的卷被静默丢弃。
-// 下面把探测拆成可观测的结论：/api/status 暴露给界面、每个账号首次探测时写一条日志。
 //
-// 边界：这里**只增加诊断，不改变可见范围**。放宽或收紧权限判定必须拿到真机数据
-//（报告者的 volumes 输出 + ls -ld /vol2/1000）再动，否则容易把「不跨账号」的硬边界改松。
+// 现在「哪个目录能看见」完全由文件系统说了算：飞牛的授权是落到目录 ACL 上的
+// （btrfs 挂 trimacl），应用只要有权限 stat/readdir 就能备份，没有就是 denied。
+// 探测负责把每个卷的结论摊开：/api/status 暴露给界面、每个账号首次探测时写一条日志。
 
 // volumeProbe 单个卷上「本人家目录」的探测结论
 type volumeProbe struct {
@@ -442,6 +292,21 @@ func probeVolumes(uid int) []volumeProbe {
 	return out
 }
 
+// sameProbes 两次探测结论是否一致（「重新检测」用它判断要不要提示已变化）
+func sameProbes(a, b []volumeProbe) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Volume != b[i].Volume || a[i].Path != b[i].Path ||
+			a[i].State != b[i].State || a[i].Readable != b[i].Readable ||
+			a[i].Err != b[i].Err {
+			return false
+		}
+	}
+	return true
+}
+
 // 探测结果缓存：newScope() 每个请求都会问一次，不能每次都 stat 9 个卷。
 type volCacheEntry struct {
 	at    time.Time
@@ -515,6 +380,12 @@ func formatVolumes(items []volumeProbe) string {
 // 应用以专用用户运行时，若某个卷连 stat 都失败，这里会直接写出来——
 // 免得再出现「界面上少了一个盘，日志里什么都没有」。
 func logVolumeRoots() {
+	// Docker / 裸端口部署用 USER_ROOT 指定备份源，没有「飞牛存储空间」这个概念，
+	// 探了只会给这类用户刷一条「没有任何卷根可见」的假警报
+	if v := strings.TrimSpace(os.Getenv("USER_ROOT")); v != "" {
+		log.Printf("[volumes] 非 fpk 部署（USER_ROOT=%s），跳过存储空间探测", v)
+		return
+	}
 	var parts []string
 	for i := 1; i <= 9; i++ {
 		root := "/vol" + strconv.Itoa(i)
@@ -4935,8 +4806,6 @@ func registerRoutes(mux *http.ServeMux, base string) {
 			"home":       sc.Home,
 			"source":     sc.Source,
 			"authorized": sc.Authorized,
-			"live":       authLive(),
-			"synced_at":  authSyncedAt(),
 		})
 	})
 	// whoami：诊断用，回显网关下发的身份 Header 与据此判定的可访问范围
@@ -4957,62 +4826,32 @@ func registerRoutes(mux *http.ServeMux, base string) {
 			"roots":                sc.Display,
 			"authorized":           sc.Authorized,
 			"env_accessible_paths": os.Getenv("TRIM_DATA_ACCESSIBLE_PATHS"),
-			"scope_live":           authLive(),
-			"scope_synced_at":      authSyncedAt(),
-			"scope_error":          authErrText(),
 		})
 	})
-	// reload-scope：默认走「热刷新」——直接重查平台授权表更新内存，不动进程。
-	// 带 ?restart=1 时退回旧行为（应用自己 停止→启动），只在热刷新不可用时用。
+	// reload-scope：重新探测各存储空间，回最新可见范围。
+	// 授权目录的真正裁决在文件系统（fnOS 的 trimacl 按授权放行），平台改完授权后
+	// 只需要把探测缓存清掉再 stat 一遍，立刻生效，不用重启应用。
 	mux.HandleFunc(base+"/api/reload-scope", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, 405, map[string]any{"error": "只支持 POST"})
 			return
 		}
-		// 只有管理员可以重新加载授权目录；没有身份（本机直连）时放行
+		// 只有管理员可以触发重新检测；没有身份（本机直连）时放行
 		if id := identityFrom(r); id.OK && !id.Admin {
-			writeJSON(w, 403, map[string]any{"error": "只有管理员可以重新加载授权目录"})
+			writeJSON(w, 403, map[string]any{"error": "只有管理员可以重新检测存储空间"})
 			return
 		}
-		if r.URL.Query().Get("restart") != "1" {
-			changed, err := refreshAuthorizedPaths()
-			if err == nil {
-				invalidateVolumes() // 授权变了：卷可见性要重新探测
-				// 立刻把生效范围回给前端，省一次往返
-				sc := newScope(r)
-				writeJSON(w, 200, map[string]any{
-					"ok": true, "live": true, "changed": changed,
-					"authorized": sc.Authorized, "source": sc.Source,
-					"roots": sc.Display, "home": sc.Home,
-					"msg": "授权目录已重新读取",
-				})
-				return
-			}
-			writeJSON(w, 200, map[string]any{
-				"ok": true, "live": false, "error": err.Error(),
-				"msg": "无法直接读取授权表，请到应用中心重启应用后生效",
-			})
-			return
-		}
-		const cli = "/usr/local/bin/appcenter-cli"
-		if _, err := os.Stat(cli); err != nil {
-			writeJSON(w, 400, map[string]any{"error": "当前环境不支持重启（未找到 appcenter-cli），请到应用中心重启应用"})
-			return
-		}
-		app := appName()
-		// 独立会话启动，避免被随后到来的停止信号一起带走
-		script := fmt.Sprintf("sleep 1; %s stop %s; sleep 2; %s start %s", cli, app, cli, app)
-		cmd := exec.Command("/bin/sh", "-c", script)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if lf, err := os.OpenFile("/tmp/encbackup-reload.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-			cmd.Stdout, cmd.Stderr = lf, lf
-		}
-		if err := cmd.Start(); err != nil {
-			writeJSON(w, 500, map[string]any{"error": "启动重启失败：" + err.Error()})
-			return
-		}
-		go func() { _ = cmd.Wait() }()
-		writeJSON(w, 200, map[string]any{"ok": true, "app": app, "msg": "应用正在重启，约 5 秒后自动恢复"})
+		uid := identityFrom(r).UID
+		before := probeVolumesCached(uid)
+		invalidateVolumes()
+		after := probeVolumesCached(uid)
+		sc := newScope(r)
+		writeJSON(w, 200, map[string]any{
+			"ok": true, "changed": !sameProbes(before, after),
+			"roots": sc.Display, "home": sc.Home, "source": sc.Source,
+			"volumes": after,
+			"msg":     "存储空间已重新检测",
+		})
 	})
 }
 
@@ -5088,8 +4927,6 @@ func main() {
 	mux.HandleFunc("/", http.HandlerFunc(serveStatic))
 
 	go scheduler()
-	// 授权目录热更新：管理员在应用中心改完勾选，几秒内自动生效，无需重启
-	go authWatcher()
 	// 启动自检：统计备份用户读不了的文件（缓存 12 小时，后台跑不阻塞启动）
 	loadAccessCheck()
 	startAccessCheck(false)

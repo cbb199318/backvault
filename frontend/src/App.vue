@@ -515,20 +515,21 @@ function pickPath(p) {
   browser.show = false;
 }
 
-// 授权目录现在由后端实时读取（后台每几秒同步一次平台授权表），
-// 管理员在应用中心改完勾选，这里不用重启应用，点一下立刻重新读取。
+// 可见范围由后端按「文件系统实际进得去的家目录」算出（飞牛的授权在文件系统层生效），
+// 所以在应用中心改完授权，点一下重新检测就能立刻生效，不用重启应用。
 const reloading = ref(false);
 async function reloadScope() {
   if (reloading.value) return;
   reloading.value = true;
   try {
     const r = await api("/api/reload-scope", { method: "POST" });
-    if (r && r.live) {
+    if (r && r.ok) {
       applyScopeRoots(r.roots, r.home);
+      if (Array.isArray(r.volumes) && status.value) status.value.volumes = r.volumes;
       await refreshScopeView();
-      showToast(r.changed ? "授权目录已更新" : "授权目录已是最新");
+      showToast(r.changed ? "存储空间已更新" : "存储空间没有变化");
     } else {
-      showToast((r && r.msg) || "无法直接读取授权目录，请到应用中心重启应用", "bad");
+      showToast((r && (r.error || r.msg)) || "重新检测失败，请稍后再试", "bad");
     }
   } catch (e) {
     showToast(e.message, "bad");
@@ -555,7 +556,7 @@ async function refreshScopeView() {
     browser.dirs = [];
   }
 }
-// 后台静默跟随：授权目录被改动后，界面在十几秒内自己更新
+// 后台静默跟随：平台改了授权（文件系统 ACL 变了）后，界面在十几秒内自己更新
 let scopeTimer = null;
 async function syncScope() {
   if (document.visibilityState !== "visible") return;
@@ -567,7 +568,7 @@ async function syncScope() {
     if (same) return;
     applyScopeRoots(roots, st.home);
     await refreshScopeView();
-    showToast("授权目录已更新");
+    showToast("可访问目录已更新");
   } catch (e) { /* 忽略：下次轮询再试 */ }
 }
 function fmtMtime(ts) {
@@ -2573,7 +2574,7 @@ onMounted(() => {
   // 备份页横幅要用到快照数与近 30 天成功率；两个接口都只读本地缓存，开销很小
   loadRepoSummary();
   loadHistory();
-  // 后端每 8 秒同步一次平台授权表，这里每 15 秒对一下，界面自动跟着变
+  // 可访问范围可能被平台改动（授权在文件系统层生效），每 15 秒对一下，界面自动跟着变
   scopeTimer = setInterval(syncScope, 15000);
   document.addEventListener("visibilitychange", onPageVisible);
   window.addEventListener("touchstart", ptrOnStart, { passive: true });
@@ -3880,9 +3881,9 @@ const mHead = computed(() => {
                     </div>
                   </div>
                   <div class="set-foot">
-                    这些位置上的目录暂时备份不了。到「应用中心 → 量子密备 → 授权目录」勾选它，再点下面按钮立即生效。
+                    上面这些位置上的目录暂时备份不了。授权类问题到「应用中心 → 量子密备 → 授权目录」勾选对应目录，改完点下面按钮重新检测即可，不用重启应用。
                     <button class="btn ghost block" :disabled="reloading" @click="reloadScope">
-                      {{ reloading ? "正在读取…" : "重新读取授权目录" }}
+                      {{ reloading ? "正在检测…" : "重新检测存储空间" }}
                     </button>
                   </div>
                 </template>
@@ -4446,10 +4447,10 @@ const mHead = computed(() => {
             {{ srcEdit.paths.includes(browser.path) ? "已添加该目录" : "使用当前目录：" + browser.path }}
           </button>
         </div>
-        <!-- 授权目录会实时同步，这里只是手动催一下，不用重启应用 -->
+        <!-- 可见范围由文件系统决定，这里只是手动催一下重新探测，不用重启应用 -->
         <div class="modal-foot" v-else>
           <button class="btn ghost block" :disabled="reloading" @click="reloadScope">
-            {{ reloading ? "正在读取…" : "刚在应用中心改过授权目录？点此立即生效" }}
+            {{ reloading ? "正在检测…" : "刚在应用中心改过授权目录？点此重新检测" }}
           </button>
         </div>
       </div>

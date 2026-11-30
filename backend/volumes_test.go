@@ -101,3 +101,57 @@ func TestHomeDirsForSkipsDeniedVolumes(t *testing.T) {
 		t.Fatalf("uid=0 应返回 nil，得到 %+v", got)
 	}
 }
+
+// 「重新检测」靠它判断要不要提示「有变化」，比较必须覆盖全部字段
+func TestSameProbes(t *testing.T) {
+	a := []volumeProbe{
+		{Volume: "存储空间1", Path: "/vol1/1000", State: "ok", Readable: true},
+		{Volume: "存储空间2", Path: "/vol2/1000", State: "denied", Err: "读不了"},
+	}
+	b := append([]volumeProbe(nil), a...)
+	if !sameProbes(a, b) {
+		t.Fatal("完全相同的探测结果应判为一致")
+	}
+	if sameProbes(a, a[:1]) {
+		t.Fatal("数量不同应判为不一致")
+	}
+	b[1].Readable = true
+	if sameProbes(a, b) {
+		t.Fatal("readable 变了应判为不一致")
+	}
+	b[1] = a[1]
+	b[1].Err = ""
+	if sameProbes(a, b) {
+		t.Fatal("err 变了应判为不一致")
+	}
+	if !sameProbes(nil, nil) {
+		t.Fatal("nil 与 nil 应一致")
+	}
+}
+
+// 授权目录只认平台启动时注入的快照：查询接口（psql）对第三方应用用户不可用，
+// 所以这里锁住「读不到就是空、绝不放大范围」的行为。
+func TestAuthorizedPathsOnlyUsesEnvSnapshot(t *testing.T) {
+	t.Setenv("TRIM_DATA_ACCESSIBLE_PATHS", "/vol1/1000/下载:/vol1/1000/相册")
+	got := authorizedPaths()
+	want := []string{"/vol1/1000/下载", "/vol1/1000/相册"}
+	if len(got) != len(want) {
+		t.Fatalf("得到 %v，期望 %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("得到 %v，期望 %v", got, want)
+		}
+	}
+
+	t.Setenv("TRIM_DATA_ACCESSIBLE_PATHS", "")
+	if got := authorizedPaths(); len(got) != 0 {
+		t.Fatalf("没有快照时应返回空，得到 %v", got)
+	}
+
+	// 相对路径 / 空项必须被丢掉，避免把奇怪的字符串当成授权根
+	t.Setenv("TRIM_DATA_ACCESSIBLE_PATHS", "relative/path::/vol1/1000/资料")
+	if got := authorizedPaths(); len(got) != 1 || got[0] != "/vol1/1000/资料" {
+		t.Fatalf("非法项未过滤：%v", got)
+	}
+}

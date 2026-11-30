@@ -390,8 +390,20 @@ const routes = [
       { name: "work", is_dir: true },
     ],
   })],
-  [/^\/api\/scope/, () => ({ dirs })],
-  [/^\/api\/reload-scope/, () => ({ ok: true })],
+  [/^\/api\/scope/, () => ({ roots: ["/vol1/1000"], home: "/vol1/1000", source: "home", authorized: [] })],
+  // 「重新检测」在真机上是清缓存重 stat 各卷，这里回同样的形状，方便预览提示与清单联动
+  [/^\/api\/reload-scope/, () => ({
+    ok: true,
+    changed: false,
+    roots: ["/vol1/1000"],
+    home: "/vol1/1000",
+    source: "home",
+    volumes: [
+      { volume: "存储空间1", path: "/vol1/1000", state: "ok", readable: true },
+      { volume: "存储空间2", path: "/vol2/1000", state: "denied", readable: false, err: "目录存在但无法读取（多半是没有授权）" },
+    ],
+    msg: "存储空间已重新检测",
+  })],
   [/^\/api\/settings/, () => ({ upload_limit_kb: 5120, limit_day_only: true, limit_from: "08:00", limit_to: "23:00", config_saved_at: "", recovery_saved_at: "2026-11-01T10:20:00+08:00" })],
   [/^\/api\/export\/recovery/, () => "量子密备 · 恢复信息（预览模式示例）"],
   [/^\/api\/export\/config/, () => ({ app: "encbackup", kind: "config", version: "0.4.6", repos: [], tasks: [] })],
