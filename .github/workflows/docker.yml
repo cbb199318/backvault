@@ -17,8 +17,12 @@ env:
 
 jobs:
   publish:
-    name: 多架构镜像 → GHCR
+    name: 多架构镜像 → GHCR / Docker Hub
     runs-on: ubuntu-latest
+    env:
+      # 用 env 间接引用 secrets：GitHub 不允许在 if 里直接用 secrets.xxx
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -90,3 +94,36 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      # 同步到 Docker Hub：不重新构建，直接把 GHCR 上的多架构清单复制过去。
+      # 两个 secret 没配就整体跳过（只发 GHCR，零密钥也能用）。
+      - name: 登录 Docker Hub
+        if: env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+
+      - name: 同步多架构镜像到 Docker Hub
+        if: env.DOCKERHUB_TOKEN != ''
+        run: |
+          set -euo pipefail
+          SRC="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          DST="docker.io/${DOCKERHUB_USERNAME}/backvault"
+          SHA_TAG="sha-${GITHUB_SHA::7}"
+          args=(-t "${DST}:${SHA_TAG}")
+
+          # master 与 tag 都推 latest；tag 额外推语义化版本号（0.6.0 / 0.6）
+          if [ "$GITHUB_REF" = "refs/heads/master" ] || [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            args+=(-t "${DST}:latest")
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            V="${GITHUB_REF_NAME#v}"
+            args+=(-t "${DST}:${V}" -t "${DST}:${V%.*}")
+          fi
+
+          echo "源：${SRC}:${SHA_TAG}"
+          printf '目标：%s\n' "${args[@]}"
+          docker buildx imagetools create "${args[@]}" "${SRC}:${SHA_TAG}"
+          docker buildx imagetools inspect "${DST}:${SHA_TAG}" | head -20
