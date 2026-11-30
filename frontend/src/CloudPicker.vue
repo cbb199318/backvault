@@ -11,7 +11,7 @@
           <!-- 新增云端 -->
           <div class="cp-item add" @click="onAdd">
             <div class="cp-ibox"><Icon name="plus" :size="14" /></div>
-            <div class="cp-itxt"><div class="nm">新增云端</div></div>
+            <div class="cp-itxt"><div class="nm">新增目的地</div></div>
           </div>
 
           <!-- 已有仓库 -->
@@ -29,7 +29,7 @@
 
           <div class="cp-empty" v-if="!repos.length">
             <p>还没有云端仓库</p>
-            <p class="hint">点上方「新增云端」添加天翼云盘 / 115 / WebDAV 仓库</p>
+            <p class="hint">点上方「新增目的地」添加天翼云盘 / 115 / WebDAV / 本机硬盘</p>
           </div>
         </div>
       </div>
@@ -83,8 +83,11 @@ const sheetEl = ref(null);
 const menu = reactive({ show: false, x: 0, y: 0, repo: null });
 const pw = reactive({ show: false, x: 0, y: 0, name: "", value: "", loading: false });
 
-// 副标题：WebDAV 显示 账号@地址；云盘显示 URI 的 rclone 路径
+// 副标题：WebDAV 显示 账号@地址；本机显示目录；云盘显示 URI 的 rclone 路径
 function subOf(r) {
+  if (r.cloud === "local") {
+    return "本机 · " + (r.local_path || r.uri || "—");
+  }
   if (r.cloud === "webdav") {
     const u = (r.dav_url || "").replace(/^https?:\/\//, "");
     return (r.dav_user ? r.dav_user + "@" : "") + (u || "WebDAV");

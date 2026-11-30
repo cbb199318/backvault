@@ -391,7 +391,9 @@ function openWizard(task) {
     });
   }
 }
-const destReady = computed(() => !!(wiz.form.dest_cloud && wiz.form.dest_subdir));
+// 本机 / 外接硬盘仓库：目的地就是仓库本身，没有「云端子目录」这一步
+const isLocalDest = computed(() => !!destRepo.value && destRepo.value.cloud === "local");
+const destReady = computed(() => !!(wiz.form.dest_cloud && (wiz.form.dest_subdir || isLocalDest.value)));
 const wizReady = computed(() => !!(wiz.form.name.trim() && wiz.form.paths.length && (destReady.value || wiz.form.repo_id)));
 function closeWizard() { wiz.show = false; }
 
@@ -694,9 +696,19 @@ function openCloudPick() {
 // 同时把该仓库的目录预填到 dest_subdir，省掉第二步手动浏览
 function onCloudPick(r) {
   wiz.form.dest_cloud = r.cloud === "tianyi" || r.cloud === "y115" ? r.cloud : r.id;
-  wiz.form.dest_subdir = dirOfRepo(r);
+  // 本地仓库没有子目录概念，直接就是仓库根
+  wiz.form.dest_subdir = r.cloud === "local" ? "" : dirOfRepo(r);
 }
+// 选中仓库那一行的副标题：本机显示目录，WebDAV 显示账号@地址，云盘显示 rclone 路径
+const destSub = computed(() => {
+  const r = destRepo.value;
+  if (!r) return "";
+  if (r.cloud === "local") return "本机 · " + (r.local_path || r.uri || "");
+  if (r.cloud === "webdav") return (r.dav_user ? r.dav_user + "@" : "") + (r.dav_url || "WebDAV").replace(/^https?:\/\//, "");
+  return (r.uri || "").replace(/^rclone:/, "");
+});
 function dirOfRepo(r) {
+  if (r.cloud === "local") return "";
   const uri = (r.uri || "").replace(/^rclone:/, "");
   if (r.cloud === "webdav") {
     const i = uri.indexOf(":");
@@ -745,8 +757,10 @@ const repoModal = reactive({
   show: false,
   saving: false,
   savingText: "",
-  form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false },
+  form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "" },
 });
+// 本机 / 外接硬盘目的地体检
+const localTest = reactive({ busy: false, ok: null, msg: "", free: 0, isRepo: false });
 // WebDAV 连接测试
 const davTest = reactive({ busy: false, ok: null, msg: "" });
 // 「服务商」选自动时，实时回显识别结果，让用户能看见并纠正
@@ -786,6 +800,28 @@ async function testDav() {
   } catch (e) { davTest.ok = false; davTest.msg = e.message; }
   davTest.busy = false;
 }
+// 本机 / 外接硬盘：让后端真的去 stat + 写一个探针文件，别只信输入
+async function testLocal() {
+  const p = repoModal.form.local_path.trim();
+  if (!p || localTest.busy) return;
+  localTest.busy = true;
+  localTest.msg = "";
+  try {
+    const r = await api("/api/local-check", { method: "POST", body: JSON.stringify({ path: p }) });
+    localTest.isRepo = !!r.is_repo;
+    localTest.free = r.free_bytes || 0;
+    if (r.err) {
+      localTest.ok = false;
+      localTest.msg = r.err;
+    } else {
+      localTest.ok = true;
+      localTest.msg = r.is_repo
+        ? "这个目录里已有 restic 仓库，会直接沿用（需要原密码）"
+        : (r.exists ? "目录可写，可以在这建仓库" : "目录还不存在，保存时会自动创建");
+    }
+  } catch (e) { localTest.ok = false; localTest.msg = e.message; }
+  localTest.busy = false;
+}
 function uriToParts(uri) {
   const s = (uri || "").replace(/^rclone:/, "");
   // WebDAV 直连：rclone:wd-xxxxxxxx:<子目录> → {cloud:"webdav", remote, subdir}
@@ -820,15 +856,18 @@ function openRepo(repo) {
     const parts = uriToParts(repo.uri);
     Object.assign(repoModal.form, {
       id: repo.id, name: repo.name, password: "",
-      cloud: repo.cloud === "webdav" ? "webdav" : parts ? parts.cloud : "other",
+      cloud: repo.cloud === "local" ? "local" : (repo.cloud === "webdav" ? "webdav" : parts ? parts.cloud : "other"),
       subdir: parts ? parts.subdir : "",
       uri: repo.uri,
       remote: repo.remote || "",
       dav_url: repo.dav_url || "", dav_user: repo.dav_user || "", dav_pass: "", dav_vendor: repo.dav_vendor || "other", brand: repo.brand || "auto",
+      local_path: repo.local_path || (repo.cloud === "local" ? repo.uri : ""),
     });
+    if (repo.cloud === "local") testLocal();
   } else {
-    Object.assign(repoModal.form, { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false });
+    Object.assign(repoModal.form, { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "" });
     davTest.ok = null; davTest.msg = "";
+    localTest.ok = null; localTest.msg = "";
   }
 }
 function onCloudChange() {
@@ -864,6 +903,7 @@ async function openCloudBrowser() {
   await browseCloud("");
 }
 function openDestBrowser() {
+  if (isLocalDest.value) return; // 本地仓库就是仓库根，没有云端目录可选
   cloudBrowser.show = true;
   cloudBrowser.mode = "dest";
   cloudBrowser.cloud = cloudLabels[wiz.form.dest_cloud] || destCloudLabel(wiz.form.dest_cloud);
@@ -944,6 +984,18 @@ async function confirmMkdir() {
   } catch (e) { showToast(e.message, "bad"); }
   mkdirDlg.creating = false;
 }
+// 切换目的地类型：只清掉与类型强相关的字段，名字保留
+function setRepoType(t) {
+  const f = repoModal.form;
+  if (f.cloud === t) return;
+  f.cloud = t;
+  f.password = "";
+  davTest.ok = null; davTest.msg = "";
+  localTest.ok = null; localTest.msg = ""; localTest.isRepo = false; localTest.free = 0;
+  if (t !== "local") f.local_path = "";
+  if (t !== "webdav") { f.dav_url = ""; f.dav_user = ""; f.dav_pass = ""; }
+  if (t !== "other") f.uri = "";
+}
 async function saveRepo() {
   if (repoModal.saving) return;
   const f = repoModal.form;
@@ -953,8 +1005,12 @@ async function saveRepo() {
     f.uri = "";
     f.password = "";
   }
-  if (!f.name) {
+  if (!f.name && f.cloud !== "local") {
     showToast("保存失败：连接名称必填", "bad");
+    return;
+  }
+  if (f.cloud === "local" && !f.local_path.trim()) {
+    showToast("保存失败：请填写目录路径", "bad");
     return;
   }
   if (f.cloud === "webdav" && (!f.dav_url.trim() || !f.dav_user.trim())) {
@@ -962,11 +1018,11 @@ async function saveRepo() {
     return;
   }
   repoModal.saving = true;
-  repoModal.savingText = f.id ? "正在保存…" : "正在保存连接…";
+  repoModal.savingText = f.id ? "正在保存…" : (f.cloud === "local" ? "正在检测目录并初始化仓库…" : "正在保存连接…");
   try {
     const r = await api("/api/repos", { method: "POST", body: JSON.stringify(f) });
     if (r.error) { showToast("保存失败：" + r.error, "bad"); return; }
-    showToast("连接已保存");
+    showToast(f.cloud === "local" ? "本地仓库已就绪" : "连接已保存");
     repoModal.show = false;
     loadAll();
     if (cloudPick.reopenAfterAdd) {
@@ -3793,7 +3849,7 @@ const mHead = computed(() => {
             <div class="dhead"><h1>设置</h1></div>
             <div class="set-cols">
               <div>
-                <div class="set-hdr">云盘仓库</div>
+                <div class="set-hdr">备份目的地</div>
                 <div class="set-group">
                   <button class="set-row" v-for="r in cfg.repos" :key="r.id" @click="setRepoId = r.id">
                     <span class="set-logo">
@@ -3806,10 +3862,10 @@ const mHead = computed(() => {
                     </span>
                     <Icon name="chevron-right" :size="16" class="set-chev" />
                   </button>
-                  <button class="set-row noic" @click="openRepo(null)"><span class="set-g set-link">添加云盘仓库…</span></button>
+                  <button class="set-row noic" @click="openRepo(null)"><span class="set-g set-link">添加备份目的地…</span></button>
                 </div>
                 <div class="set-foot" v-if="!cfg.repos.length">新建备份任务时也可以顺手添加。</div>
-                <div class="set-foot" v-if="!isAdmin">每位用户只能看到和管理自己添加的云盘仓库。导出恢复信息、配置备份和上传限速由管理员设置。</div>
+                <div class="set-foot" v-if="!isAdmin">每位用户只能看到和管理自己添加的备份目的地。导出恢复信息、配置备份和上传限速由管理员设置。</div>
 
                 <template v-if="isAdmin">
 <div class="set-hdr">数据安全</div>
@@ -4049,7 +4105,7 @@ const mHead = computed(() => {
 
           <!-- 备份目的地：两步式（选云端 → 选/新建目录） -->
           <div class="sec">
-            <div class="sec-head"><b><i class="sec-n">2</i>备份目的地</b><button type="button" class="link-btn" @click="openRepo(null)">新增云端</button></div>
+            <div class="sec-head"><b><i class="sec-n">2</i>备份目的地</b><button type="button" class="link-btn" @click="openRepo(null)">新增目的地</button></div>
             <div class="sec-card dest-card">
               <div class="dest-grid">
               <div class="fld">
@@ -4060,7 +4116,7 @@ const mHead = computed(() => {
                     <Icon v-else :name="cloudIcon(repoBrand(destRepo))" :size="20" />
                     <span class="cpb-txt">
                       <b>{{ destRepo.name }}</b>
-                      <small>{{ destRepo.cloud === "webdav" ? (destRepo.dav_user ? destRepo.dav_user + "@" : "") + (destRepo.dav_url || "WebDAV").replace(/^https?:\/\//, "") : (destRepo.uri || "").replace(/^rclone:/, "") }}</small>
+                      <small>{{ destSub }}</small>
                     </span>
                   </template>
                   <span v-else class="ph">选择云端仓库</span>
@@ -4068,10 +4124,10 @@ const mHead = computed(() => {
                 </button>
               </div>
               <div class="fld">
-                <span>② 选择目标目录</span>
-                <button type="button" class="dir-pick-btn" :disabled="!wiz.form.dest_cloud" @click="openDestBrowser">
-                  <span :class="{ ph: !wiz.form.dest_subdir }">{{ wiz.form.dest_subdir || "点此浏览云盘，选择或新建目录" }}</span>
-                  <i class="chev-r">›</i>
+                <span>{{ isLocalDest ? "② 仓库位置" : "② 选择目标目录" }}</span>
+                <button type="button" class="dir-pick-btn" :disabled="!wiz.form.dest_cloud || isLocalDest" @click="openDestBrowser">
+                  <span :class="{ ph: !wiz.form.dest_subdir && !isLocalDest }">{{ isLocalDest ? (destRepo.local_path || destRepo.uri) : (wiz.form.dest_subdir || "点此浏览云盘，选择或新建目录") }}</span>
+                  <i class="chev-r" v-if="!isLocalDest">›</i>
                 </button>
               </div>
               </div>
@@ -4097,7 +4153,7 @@ const mHead = computed(() => {
               </div>
               <div class="flow-line" v-if="destReady && wiz.form.paths.length">
                 <span class="node">fnos 本地</span><i class="lk">──▶</i>
-                <span class="node hi">{{ wiz.form.dest_subdir }}</span>
+                <span class="node hi">{{ isLocalDest ? "本机仓库" : wiz.form.dest_subdir }}</span>
               </div>
             </div>
           </div>
@@ -4245,15 +4301,45 @@ const mHead = computed(() => {
     <div class="mask" v-if="repoModal.show">
       <div class="modal">
         <div class="modal-head">
-          <h3>云盘连接</h3>
+          <h3>{{ repoModal.form.id ? "编辑目的地" : "添加备份目的地" }}</h3>
           <button class="x" @click="repoModal.show = false">✕</button>
         </div>
         <div class="modal-body">
+          <div class="fld">
+            <span>类型</span>
+            <div class="seg">
+              <button type="button" :class="{ on: repoModal.form.cloud === 'webdav' }" @click="setRepoType('webdav')">WebDAV</button>
+              <button type="button" :class="{ on: repoModal.form.cloud === 'local' }" @click="setRepoType('local')">本机 / 外接硬盘</button>
+              <button type="button" :class="{ on: repoModal.form.cloud === 'other' }" @click="setRepoType('other')">自定义</button>
+            </div>
+          </div>
           <label class="fld">
-            <span>连接名称</span>
-            <input v-model="repoModal.form.name" placeholder="例如：我的 115 网盘" />
+            <span>{{ repoModal.form.cloud === "local" ? "名称（可留空）" : "连接名称" }}</span>
+            <input v-model="repoModal.form.name" :placeholder="repoModal.form.cloud === 'local' ? '留空则按目录名自动命名' : '例如：我的 115 网盘'" />
           </label>
-          <template v-if="repoModal.form.cloud === 'webdav'">
+          <template v-if="repoModal.form.cloud === 'local'">
+            <label class="fld">
+              <span>目录</span>
+              <div class="inrow">
+                <input v-model="repoModal.form.local_path" class="mono" @input="localTest.msg = ''" placeholder="/vol1/1000/backup（也可填外接盘挂载的绝对路径）" />
+                <button type="button" class="btn ghost" :disabled="localTest.busy || !repoModal.form.local_path.trim()" @click="testLocal">{{ localTest.busy ? "检测中…" : "检测" }}</button>
+              </div>
+              <div class="fld-hint">备份直接写进这个目录，不经过云盘，也不经 rclone 中转</div>
+            </label>
+            <div class="fld" v-if="localTest.msg">
+              <span>检测结果</span>
+              <div :class="localTest.ok ? 'tst-ok' : 'tst-bad'">
+                {{ localTest.msg }}
+                <template v-if="localTest.ok && localTest.free">（剩余 {{ fmtBytes(localTest.free) }}）</template>
+              </div>
+            </div>
+            <label class="fld" v-if="localTest.isRepo">
+              <span>原仓库密码</span>
+              <input type="password" v-model="repoModal.form.password" autocomplete="new-password" placeholder="目录里已有仓库，必须填写原密码" />
+            </label>
+            <div class="hint-box">外接硬盘建议单独建一个目录（如 <b>/vol1/1000/backup/restic</b>）。拔下硬盘插到别的机器，<code>restic -r 该目录 snapshots</code> 就能直接打开还原，不依赖本应用。</div>
+          </template>
+          <template v-else-if="repoModal.form.cloud === 'webdav'">
             <label class="fld">
               <span>服务器地址</span>
               <input v-model="repoModal.form.dav_url" @input="davTest.msg = ''" placeholder="https://dav.example.com:5006/dav（需以 http:// 或 https:// 开头）" />
@@ -4685,7 +4771,7 @@ const mHead = computed(() => {
       <div class="modal" style="width:400px;" @click.stop>
         <div class="modal-body" style="padding-top:20px;">
           <h3 style="font-size:16px; text-align:center; margin-bottom:6px;">移除「{{ rmDlg.opt ? rmDlg.opt.name : "" }}」？</h3>
-          <p style="font-size:13px; color:#6b7280; text-align:center; margin-bottom:14px;">已备份的数据会保留在云盘；<b>未备份的空仓库将一并清理</b></p>
+          <p style="font-size:13px; color:#6b7280; text-align:center; margin-bottom:14px;">{{ rmDlg.opt && rmDlg.opt.cloud === "local" ? "只移除应用里的记录，硬盘上的仓库文件原样保留（要清理请手动删目录）" : "已备份的数据会保留在云盘；未备份的空仓库将一并清理" }}</p>
         </div>
         <div class="modal-foot pair">
           <button class="btn ghost block" @click="rmDlg.show = false">取消</button>

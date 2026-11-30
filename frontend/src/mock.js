@@ -79,6 +79,18 @@ const repos = [
     latest_time: daysAgo(2, 5, 0),
     cached: true,
   },
+  // 本机 / 外接硬盘：没有云端子目录，仓库就是目录本身
+  {
+    id: "r6",
+    name: "外接硬盘 · 备份",
+    cloud: "local",
+    uri: "/vol1/1000/backup/restic",
+    local_path: "/vol1/1000/backup/restic",
+    count: 4,
+    task_count: 1,
+    latest_time: daysAgo(0, 9, 30),
+    cached: true,
+  },
 ];
 
 const tasks = [
@@ -391,6 +403,15 @@ const routes = [
     ],
   })],
   [/^\/api\/scope/, () => ({ roots: ["/vol1/1000"], home: "/vol1/1000", source: "home", authorized: [] })],
+  // 本地仓库目的地体检：预览里固定回一个「可用、目录已存在」的结果
+  [/^\/api\/local-check/, () => ({
+    path: "/vol1/1000/backup/restic",
+    exists: true,
+    is_dir: true,
+    writable: true,
+    is_repo: false,
+    free_bytes: 214748364800,
+  })],
   // 「重新检测」在真机上是清缓存重 stat 各卷，这里回同样的形状，方便预览提示与清单联动
   [/^\/api\/reload-scope/, () => ({
     ok: true,

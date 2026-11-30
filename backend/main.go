@@ -646,9 +646,18 @@ type Repo struct {
 	DavVendor string `json:"dav_vendor,omitempty"` // other / owncloud / nextcloud / sharepoint
 	// 品牌标识：用户手动指定时优先于自动识别（auto / tianyi / y115 / baidu / aliyun / openlist / webdav）
 	// 主要用于 WebDAV 走 OpenList 中转、仓库名里看不出上游网盘的场景
-	Brand  string `json:"brand,omitempty"`
-	Inited bool   `json:"inited,omitempty"` // restic init 已成功完成
-	Owner  int    `json:"owner,omitempty"`  // 创建者 UID，0 = 旧数据（归管理员），见 owner.go
+	Brand string `json:"brand,omitempty"`
+	// 本机 / 外接硬盘（cloud=local）：URI 就是绝对路径，走 restic 原生 local 后端。
+	// 单独留一份便于界面回显，也便于识别「这块盘拔掉了」这类状态。
+	LocalPath string `json:"local_path,omitempty"`
+	// SMB / SFTP（cloud=smb / sftp）：连接参数写进 rclone.conf，URI 为 rclone:<远端>:<路径>
+	SrvHost  string `json:"srv_host,omitempty"`
+	SrvPort  int    `json:"srv_port,omitempty"`
+	SrvUser  string `json:"srv_user,omitempty"`
+	SrvPass  string `json:"srv_pass,omitempty"`  // 输出时掩码
+	SrvShare string `json:"srv_share,omitempty"` // 仅 SMB：共享名（拼在 URI 路径最前面）
+	Inited   bool   `json:"inited,omitempty"`    // restic init 已成功完成
+	Owner    int    `json:"owner,omitempty"`     // 创建者 UID，0 = 旧数据（归管理员），见 owner.go
 }
 
 type Task struct {
@@ -765,6 +774,9 @@ func unmaskPassword(r Repo, stored *Repo) Repo {
 	}
 	if r.DavPass == "******" || r.DavPass == "" {
 		r.DavPass = stored.DavPass
+	}
+	if r.SrvPass == "******" || r.SrvPass == "" {
+		r.SrvPass = stored.SrvPass
 	}
 	return r
 }
@@ -955,6 +967,13 @@ func writeRcloneSection(name string, kvs [][2]string) error {
 // password 为空时自动随机生成（旧逻辑）；非空则用传入的密码（新建任务的密码在任务侧生成）。
 // 调用方需持有 cfgMu。返回（仓库，是否新建，错误）。
 func findOrCreateRepoLocked(ident identity, cloudKey, subdir, password string) (*Repo, bool, error) {
+	// 本机 / 外接硬盘：目的地直接就是一个仓库，不再按子目录切分
+	if rp := findRepo(cloudKey); rp != nil && rp.Cloud == "local" {
+		if !canAccess(ident, rp.Owner) {
+			return nil, false, fmt.Errorf("这个本地仓库属于其他用户")
+		}
+		return rp, false, nil
+	}
 	sub := strings.Trim(subdir, "/")
 	if sub == "" {
 		return nil, false, fmt.Errorf("目标目录不能为空")
@@ -1843,6 +1862,9 @@ func configHandler(w http.ResponseWriter, r *http.Request) {
 			if cp.Repos[i].DavPass != "" {
 				cp.Repos[i].DavPass = "******"
 			}
+			if cp.Repos[i].SrvPass != "" {
+				cp.Repos[i].SrvPass = "******"
+			}
 		}
 		cp.Tasks = make([]Task, 0, len(cfg.Tasks))
 		var srcTasks []*Task
@@ -1910,9 +1932,60 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 		} else {
 			nr.Owner = ownerFor(ident)
 		}
-		if restricted(ident) && nr.Cloud != "webdav" && !exists {
-			writeJSON(w, 403, map[string]string{"error": "普通用户只能添加自己的 WebDAV 云盘"})
+		if restricted(ident) && nr.Cloud != "webdav" && nr.Cloud != "local" && !exists {
+			writeJSON(w, 403, map[string]string{"error": "普通用户只能添加自己的 WebDAV 云盘或本地目录"})
 			return
+		}
+		// 本机 / 外接硬盘：URI 就是绝对路径，不经过 rclone
+		localHasRepo := false
+		if nr.Cloud == "local" {
+			cfgMu.Lock()
+			if old := findRepo(nr.ID); old != nil {
+				nr = unmaskPassword(nr, old)
+			}
+			cfgMu.Unlock()
+			p := strings.TrimSpace(nr.LocalPath)
+			if p == "" {
+				p = strings.TrimSpace(nr.URI)
+			}
+			abs, chk, err := prepareLocalRepo(r, p)
+			if err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+			// 同一目录只允许一个仓库，否则两个任务会往同一个仓库里塞快照
+			cfgMu.Lock()
+			for i := range cfg.Repos {
+				if cfg.Repos[i].Cloud == "local" && cfg.Repos[i].URI == abs && cfg.Repos[i].ID != nr.ID {
+					other := cfg.Repos[i].Name
+					cfgMu.Unlock()
+					writeJSON(w, 400, map[string]string{"error": "这个目录已经是「" + other + "」的仓库了，换一个子目录"})
+					return
+				}
+			}
+			cfgMu.Unlock()
+			nr.LocalPath = abs
+			nr.URI = abs
+			nr.Remote, nr.DavURL, nr.DavUser, nr.DavPass, nr.DavVendor = "", "", "", "", ""
+			nr.SrvHost, nr.SrvPort, nr.SrvUser, nr.SrvPass, nr.SrvShare = "", 0, "", "", ""
+			nr.Cloud = "local"
+			if nr.Name == "" {
+				nr.Name = "本机·" + filepath.Base(abs)
+			}
+			if chk.IsRepo {
+				// 目录里已经有 restic 仓库（比如硬盘拔下来又插回来）：
+				// 绝不能拿新生成的随机密码盖上去，否则这个仓库就永远打不开了。
+				localHasRepo = true
+				nr.Inited = true // 跳过 init，改成验证密码能打开
+				if strings.TrimSpace(nr.Password) == "" {
+					writeJSON(w, 400, map[string]string{"error": "这个目录里已经有加密仓库了，请填写原来的仓库密码"})
+					return
+				}
+				if _, verr := runResticCapture(&nr, []string{"snapshots", "--json", "--no-lock"}, ""); verr != nil {
+					writeJSON(w, 400, map[string]string{"error": "这个目录里已有仓库，但密码打不开：" + strings.TrimSpace(verr.Error())})
+					return
+				}
+			}
 		}
 		// WebDAV 直连：校验必填项、生成远端名、写 rclone.conf、拼 URI
 		if nr.Cloud == "webdav" {
@@ -2001,7 +2074,7 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 		// 新仓库自动 restic init（目录冲突/云盘不可写时回滚并报错）
 		// 用带超时的执行，避免云盘 404/500 时 restic 无限退避重试卡死保存请求。
 		// 纯连接（无目录）跳过 init——它只是云盘连接，仓库在任务创建时才真正初始化。
-		if isNew && !isConn {
+		if isNew && !isConn && !localHasRepo {
 			logPath := filepath.Join(varDir(), "init-"+nr.ID+".log")
 			ires := initRepoTimeout(&nr, logPath, 180*time.Second)
 			if ires.Err != nil {
@@ -4700,6 +4773,7 @@ func registerRoutes(mux *http.ServeMux, base string) {
 	mux.HandleFunc(base+"/api/mkdir-cloud", mkdirCloudHandler)
 	mux.HandleFunc(base+"/api/test-dav", testDavHandler)
 	mux.HandleFunc(base+"/api/repos", reposHandler)
+	mux.HandleFunc(base+"/api/local-check", localCheckHandler) // 本地仓库目的地体检
 	mux.HandleFunc(base+"/api/repos/verify", repoVerifyHandler) // 防 base=="" 时歧义
 	mux.HandleFunc(base+"/api/repos/summary", repoSummaryHandler)
 	mux.HandleFunc(base+"/api/repos/", func(w http.ResponseWriter, r *http.Request) {

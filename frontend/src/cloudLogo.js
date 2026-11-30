@@ -23,6 +23,9 @@ export const BRANDS = {
   baidu: { label: "百度网盘", logo: baidu, icon: "cloud" },
   aliyun: { label: "阿里云盘", logo: aliyun, icon: "cloud" },
   openlist: { label: "OpenList 中转", logo: "", icon: "cloud-question" },
+  local: { label: "本机 / 外接硬盘", logo: "", icon: "server" },
+  smb: { label: "SMB 共享", logo: "", icon: "server" },
+  sftp: { label: "SFTP", logo: "", icon: "server" },
   webdav: { label: "WebDAV", logo: "", icon: "server" },
   other: { label: "云端", logo: "", icon: "cloud" },
 };
@@ -103,6 +106,7 @@ export function brandOf(repo) {
   if (explicit && explicit !== "auto" && BRANDS[explicit]) return explicit;
 
   if (repo.cloud === "tianyi" || repo.cloud === "y115") return repo.cloud;
+  if (repo.cloud === "local" || repo.cloud === "smb" || repo.cloud === "sftp") return repo.cloud;
 
   const byHost = matchRules(hostOf(repo.dav_url) || hostOf(repo.uri), HOST_RULES);
   if (byHost) return byHost;
