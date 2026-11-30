@@ -1,5 +1,8 @@
 # 量子密备（BackVault）
 
+[![CI](https://github.com/cbb199318/backvault/actions/workflows/ci.yml/badge.svg)](https://github.com/cbb199318/backvault/actions/workflows/ci.yml)
+[![Docker](https://github.com/cbb199318/backvault/actions/workflows/docker.yml/badge.svg)](https://github.com/cbb199318/backvault/actions/workflows/docker.yml)
+
 基于 [restic](https://restic.net/) 的**飞牛（fnOS）加密备份应用**。向导式创建备份任务，定时加密备份到云盘（天翼云盘 / 115 网盘 / OpenList 挂载的任意 WebDAV），支持可视化浏览快照与精确还原。
 
 > 一款为 NAS 打造的自托管、端到端加密的备份与还原工具。数据在本地用 restic 加密后再上传云端，云端只存放密文。
@@ -8,6 +11,7 @@
 
 - 🔐 **加密备份**：restic 仓库，密码随机生成，数据先加密后上传，云端无明文
 - ☁️ **多云盘支持**：天翼云盘 / 115 网盘 / 任意 WebDAV（OpenList 挂载）作为远端仓库
+- 🗂 **多存储空间**：自动识别 /vol1 ~ /vol9 上的家目录；某个卷不可访问时，设置页会写明原因，而不是让目录凭空消失
 - 🗓 **定时调度**：内置调度器，按「每 N 天 / 每周 / 每日」周期自动备份
 - 📊 **进度可视化**：备份任务卡片内嵌进度条（开始时间、已处理数据量），无需依赖 restic 原生日志
 - 🧾 **日志精简视图**：restic 海量后台日志解析为关键节点时间轴 + 一行结果
@@ -78,10 +82,17 @@ mkdir -p backup-src data
 
 # 2. 修改 docker-compose.yml 里的 AUTH_PASS 为强密码
 
-# 3. 构建并启动
-docker compose up -d --build
+# 3. 启动：默认拉 GHCR 上的多架构镜像（linux/amd64 / linux/arm64 自动匹配宿主）
+docker compose up -d
 
 # 4. 浏览器访问 http://主机IP:5175，用 AUTH_USER/AUTH_PASS 登录
+```
+
+想自己构建镜像（离线环境 / 改过代码）：
+
+```bash
+./build.sh docker        # 组装 dist/docker/amd64 并本地构建 backvault:latest
+docker compose up -d --build   # 记得把 compose 里的 image 改回 backvault:latest
 ```
 
 ### 方式二：fnOS fpk 应用包
