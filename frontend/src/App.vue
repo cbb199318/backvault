@@ -159,6 +159,12 @@ function statusInfo(t) {
 // 状态
 // ---------------------------------------------------------------------------
 const status = ref(null);
+// 卷探测结论（后端 /api/status 的 volumes）：只挑异常的出来。
+// 正常机器（只有存储空间1、且能读）不会显示任何提示；看不到某个空间时才给原因（issue #3）。
+const volIssues = computed(() => {
+  const list = status.value && Array.isArray(status.value.volumes) ? status.value.volumes : [];
+  return list.filter((v) => v && v.state && v.state !== "ok");
+});
 const cfg = reactive({ repos: [], tasks: [] });
 const progress = reactive({
   task_id: "", started_at: "", percent: 0, files_done: 0, bytes_done: 0,
@@ -444,9 +450,20 @@ function confirmSrc() {
   wiz.form.paths = [...srcEdit.paths];
   srcEdit.show = false;
 }
+// volLabel 由绝对路径推导所在存储空间的界面名。
+// 以前这里写死「存储空间1」，多存储空间的机器上会把 /vol2 的目录也标成空间1（issue #3）。
+// /vol02、/vol03 是飞牛云存储的 fuse 挂载，两位编号按「云存储」处理。
+function volLabel(p) {
+  const m = /^\/vol(\d{1,2})(\/|$)/.exec(String(p || ""));
+  if (!m) return "存储空间";
+  return m[1].length > 1 ? "云存储" : "存储空间" + m[1];
+}
+
 function dispPath(p) {
   const s = shortPath(p);
-  return s.startsWith("/") ? s : "存储空间1/我的文件/" + s;
+  // 相对本人家目录的路径：前缀用家目录所在的卷
+  if (!s.startsWith("/")) return volLabel(HOME_ROOT.value) + "/我的文件/" + s;
+  return s;
 }
 
 // 目录选择器（仿飞牛：大图标列表，点行=选中，右侧 › 进入子级）
@@ -3850,6 +3867,26 @@ const mHead = computed(() => {
                 <div class="set-foot">{{ settings.upload_limit_kb && settings.limit_day_only ? "时段以外全速上传，适合白天限速、夜里全速。" : "备份时家里网速变卡，可以在这里限制上传带宽。" }}从下一次备份开始生效。</div>
                 </template>
 
+                <!-- 存储空间异常才出现：多盘机器上某个卷不可访问时，这里给出原因和去处（issue #3） -->
+                <template v-if="volIssues.length">
+                  <div class="set-hdr">存储空间</div>
+                  <div class="set-group">
+                    <div class="set-row" v-for="v in volIssues" :key="v.path">
+                      <span class="set-tile t-red"><Icon name="database" :size="17" /></span>
+                      <span class="set-g">
+                        <b>{{ v.volume }}</b>
+                        <small>{{ v.err || "不可访问" }}</small>
+                      </span>
+                    </div>
+                  </div>
+                  <div class="set-foot">
+                    这些位置上的目录暂时备份不了。到「应用中心 → 量子密备 → 授权目录」勾选它，再点下面按钮立即生效。
+                    <button class="btn ghost block" :disabled="reloading" @click="reloadScope">
+                      {{ reloading ? "正在读取…" : "重新读取授权目录" }}
+                    </button>
+                  </div>
+                </template>
+
                 <div class="set-hdr">通用</div>
                 <div class="set-group">
                   <div class="set-row">
@@ -4391,7 +4428,7 @@ const mHead = computed(() => {
                 <Icon class="fold-ic" name="folder" :size="30" />
                 <span class="nm">
                   <b>{{ d.name }}</b>
-                  <span class="sub">存储空间1 {{ fmtMtime(d.mtime) }}</span>
+                  <span class="sub">{{ volLabel(pathFull(d)) }} {{ fmtMtime(d.mtime) }}</span>
                 </span>
                 <i class="chev" v-if="d.count > 0" @click.stop="browseTo(pathFull(d))">›</i>
               </div>

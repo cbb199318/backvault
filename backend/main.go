@@ -333,6 +333,8 @@ func authWatcher() {
 			cur := append([]string(nil), scopeCache...)
 			scopeMu.RUnlock()
 			log.Printf("[scope] 授权目录已更新：%v", cur)
+			// 授权变了，卷的可见性可能也变了，下一轮重新探测并重新记日志
+			invalidateVolumes()
 		}
 	}
 	tick()
@@ -342,17 +344,209 @@ func authWatcher() {
 	}
 }
 
-// homeDirsFor：指定用户在各卷上的家目录（存在才纳入），实现多用户隔离
-func homeDirsFor(uid int) []string {
+// ── 存储空间探测 ────────────────────────────────────────────────────────────
+//
+// issue #3：多存储空间的机器上「存储空间2」整个不见，既没有提示也没有日志。
+// 根因是原先的 homeDirsFor() 只认 os.Stat 成功的卷，被 ACL 挡住的卷被静默丢弃。
+// 下面把探测拆成可观测的结论：/api/status 暴露给界面、每个账号首次探测时写一条日志。
+//
+// 边界：这里**只增加诊断，不改变可见范围**。放宽或收紧权限判定必须拿到真机数据
+//（报告者的 volumes 输出 + ls -ld /vol2/1000）再动，否则容易把「不跨账号」的硬边界改松。
+
+// volumeProbe 单个卷上「本人家目录」的探测结论
+type volumeProbe struct {
+	Volume   string `json:"volume"`        // 界面标签，如 存储空间2
+	Path     string `json:"path"`          // /vol2/1000
+	State    string `json:"state"`         // ok / no_home / denied / not_dir
+	Readable bool   `json:"readable"`      // 目录真能列出来（Stat 过了不等于读得了）
+	Err      string `json:"err,omitempty"` // 人话原因，直接给界面展示
+}
+
+// dirReadable 目录能否列举：Stat 成功只说明父目录可遍历，读还需要 r 权限。
+// 空目录返回 io.EOF，算成功。
+func dirReadable(p string) bool {
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	_, err = f.Readdirnames(1)
+	return err == nil || errors.Is(err, io.EOF)
+}
+
+// volLabelFor 由卷根推导界面标签。
+// /vol1 → 存储空间1；/vol02、/vol03 是飞牛云存储的 fuse 挂载，两位编号按「云存储」处理。
+func volLabelFor(root string) string {
+	name := filepath.Base(root)
+	if !strings.HasPrefix(name, "vol") {
+		return "存储空间"
+	}
+	num := strings.TrimPrefix(name, "vol")
+	if len(num) > 1 {
+		return "云存储"
+	}
+	return "存储空间" + num
+}
+
+// probeVolume 探测单个卷根下的家目录。ok=false 表示这块盘不存在，调用方应跳过。
+func probeVolume(root string, uid int) (v volumeProbe, ok bool) {
+	v = volumeProbe{
+		Volume: volLabelFor(root),
+		Path:   filepath.Join(root, strconv.Itoa(uid)),
+	}
+
+	// ① 卷根。stat 失败且不是「不存在」，说明连卷都进不去（权限）
+	if _, err := os.Stat(root); err != nil {
+		if os.IsNotExist(err) {
+			return v, false
+		}
+		v.State = "denied"
+		v.Err = "存储空间本身不可访问：" + err.Error()
+		return v, true
+	}
+
+	// ② 家目录
+	fi, err := os.Stat(v.Path)
+	switch {
+	case err == nil && !fi.IsDir():
+		v.State = "not_dir"
+		v.Err = "该路径不是目录"
+	case err == nil:
+		v.State = "ok"
+		v.Readable = dirReadable(v.Path)
+		if !v.Readable {
+			v.Err = "目录存在但无法读取（多半是没有授权）"
+		}
+	case os.IsNotExist(err):
+		v.State = "no_home"
+		v.Err = "这个账号在该存储空间还没有家目录"
+	default:
+		v.State = "denied"
+		v.Err = err.Error()
+	}
+	return v, true
+}
+
+// probeVolumes 逐个卷探测本人家目录。/volN 不存在（没这块盘）的直接跳过，
+// 其余情况都返回，让界面能说清「为什么看不到」。
+func probeVolumes(uid int) []volumeProbe {
 	if uid <= 0 {
 		return nil
 	}
-	sub := strconv.Itoa(uid)
-	var out []string
+	var out []volumeProbe
 	for i := 1; i <= 9; i++ {
-		cand := filepath.Join("/vol"+strconv.Itoa(i), sub)
-		if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
-			out = append(out, cand)
+		if v, ok := probeVolume("/vol"+strconv.Itoa(i), uid); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// 探测结果缓存：newScope() 每个请求都会问一次，不能每次都 stat 9 个卷。
+type volCacheEntry struct {
+	at    time.Time
+	items []volumeProbe
+}
+
+var (
+	volMu     sync.Mutex
+	volCache  = map[int]volCacheEntry{}
+	volLogged = map[int]bool{} // 每个账号只写一次启动日志，避免刷屏
+)
+
+const volCacheTTL = 30 * time.Second
+
+func probeVolumesCached(uid int) []volumeProbe {
+	// Docker / 裸端口部署（USER_ROOT 模式）没有「家目录」概念，不探测也不记日志
+	if uid <= 0 {
+		return nil
+	}
+	volMu.Lock()
+	if e, ok := volCache[uid]; ok && time.Since(e.at) < volCacheTTL {
+		items := e.items
+		volMu.Unlock()
+		return items
+	}
+	volMu.Unlock()
+
+	items := probeVolumes(uid)
+
+	volMu.Lock()
+	volCache[uid] = volCacheEntry{at: time.Now(), items: items}
+	first := !volLogged[uid]
+	if uid > 0 {
+		volLogged[uid] = true
+	}
+	volMu.Unlock()
+
+	if first {
+		log.Printf("[volumes] uid=%d %s", uid, formatVolumes(items))
+	}
+	return items
+}
+
+// invalidateVolumes 授权目录变化后清空缓存，下次请求重新探测并重新写日志
+func invalidateVolumes() {
+	volMu.Lock()
+	volCache = map[int]volCacheEntry{}
+	volLogged = map[int]bool{}
+	volMu.Unlock()
+}
+
+func formatVolumes(items []volumeProbe) string {
+	if len(items) == 0 {
+		return "没有探测到任何存储空间"
+	}
+	parts := make([]string, 0, len(items))
+	for _, v := range items {
+		s := v.Volume + " " + v.Path + " " + v.State
+		switch {
+		case v.Readable:
+			s += "(可读)"
+		case v.Err != "":
+			s += "(" + v.Err + ")"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "；")
+}
+
+// logVolumeRoots 启动时打一条与账号无关的卷根清单。
+// 应用以专用用户运行时，若某个卷连 stat 都失败，这里会直接写出来——
+// 免得再出现「界面上少了一个盘，日志里什么都没有」。
+func logVolumeRoots() {
+	var parts []string
+	for i := 1; i <= 9; i++ {
+		root := "/vol" + strconv.Itoa(i)
+		fi, err := os.Stat(root)
+		switch {
+		case err == nil && fi.IsDir():
+			parts = append(parts, root)
+		case err == nil:
+			parts = append(parts, root+"(不是目录)")
+		case os.IsNotExist(err):
+			// 没这块盘，忽略，不刷日志
+		default:
+			parts = append(parts, root+"("+err.Error()+")")
+		}
+	}
+	if len(parts) == 0 {
+		log.Printf("[volumes] 启动探测：没有任何卷根可见，备份源可能全部不可用")
+		return
+	}
+	log.Printf("[volumes] 启动探测，可见卷根：%s", strings.Join(parts, "；"))
+}
+
+// homeDirsFor：指定用户在各卷上的家目录（存在才纳入），实现多用户隔离
+//
+// 语义与旧版一致：Stat 得到目录就纳入，可读性只由 probeVolumes 单独报告。
+// 未授权的卷在这里仍然不出现（issue #3 的根因），但不再是「无声消失」——
+// /api/status 的 volumes 与启动日志都会说明原因。
+func homeDirsFor(uid int) []string {
+	var out []string
+	for _, v := range probeVolumesCached(uid) {
+		if v.State == "ok" {
+			out = append(out, v.Path)
 		}
 	}
 	return out
@@ -1739,6 +1933,7 @@ func statusHandler(gateway string) http.HandlerFunc {
 			"user_root":   sc.Display[0],
 			"roots":       sc.Display,
 			"home":        home,
+			"volumes":     probeVolumesCached(sc.ID.UID),
 			"auth": map[string]any{
 				"uid":        sc.ID.UID,
 				"name":       sc.ID.Name,
@@ -4782,6 +4977,7 @@ func registerRoutes(mux *http.ServeMux, base string) {
 		if r.URL.Query().Get("restart") != "1" {
 			changed, err := refreshAuthorizedPaths()
 			if err == nil {
+				invalidateVolumes() // 授权变了：卷可见性要重新探测
 				// 立刻把生效范围回给前端，省一次往返
 				sc := newScope(r)
 				writeJSON(w, 200, map[string]any{
@@ -4851,6 +5047,9 @@ func main() {
 	_ = os.MkdirAll(filepath.Join(varDir(), "cache"), 0o755)
 	_ = os.MkdirAll(logDir(), 0o755)
 	loadConfig()
+	// 存储空间可见性：应用以专用用户运行时，未被授权的卷可能连 stat 都失败（issue #3）。
+	// 先把卷根清单写进日志；每个账号首次打开界面时还会补一条家目录明细。
+	logVolumeRoots()
 
 	// 注意：分发包内不预置任何 rclone 远端/仓库（避免泄露开发者环境配置）。
 	// 首次使用请在 Web UI「云端仓库」中自行添加。

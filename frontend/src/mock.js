@@ -250,13 +250,27 @@ const dirs = [
 
 const routes = [
   [/^\/api\/status/, () => ({
-    version: "0.3.9",
+    app: "encbackup",
+    version: "0.5.3",
+    gateway: "",
+    socket_mode: false,
+    data_dir: "/vol1/@appdata/encbackup",
+    restic_ready: true,
     restic_version: "0.17.3",
     rclone_version: "v1.68.1",
     user_root: "/vol1/1000",
     home: "/vol1/1000",
     roots: ["/vol1/1000", "/vol1/2000"],
     running_task: "t2",
+    auth: { uid: 1000, name: "caobingbing", admin: true, identified: true, source: "gateway" },
+    run_user: "encbackup",
+    data_error: "",
+    access_check: null,
+    // 故意留一个不可访问的卷：预览设置页的「存储空间」提示（issue #3）
+    volumes: [
+      { volume: "存储空间1", path: "/vol1/1000", state: "ok", readable: true },
+      { volume: "存储空间2", path: "/vol2/1000", state: "denied", readable: false, err: "目录存在但无法读取（多半是没有授权）" },
+    ],
   })],
   [/^\/api\/config/, () => ({ repos, tasks, restores: [] })],
   [/^\/api\/update/, () => ({
