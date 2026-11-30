@@ -763,12 +763,15 @@ const repoModal = reactive({
   show: false,
   saving: false,
   savingText: "",
-  form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "" },
+  form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "", conf_text: "" },
 });
 // 本机 / 外接硬盘目的地体检
 const localTest = reactive({ busy: false, ok: null, msg: "", free: 0, isRepo: false });
 // SMB / SFTP 连接测试
 const srvTest = reactive({ busy: false, ok: null, msg: "" });
+// 自定义 rclone 远端：粘贴配置后真连一次
+const customTest = reactive({ busy: false, ok: null, msg: "" });
+const customPass = reactive({ plain: "", busy: false, msg: "" });
 // WebDAV 连接测试
 const davTest = reactive({ busy: false, ok: null, msg: "" });
 // 「服务商」选自动时，实时回显识别结果，让用户能看见并纠正
@@ -854,6 +857,52 @@ async function testSrv() {
   } catch (e) { srvTest.ok = false; srvTest.msg = e.message; }
   srvTest.busy = false;
 }
+// 自定义 rclone 远端：界面只显示路径部分，URI 里的远端名不给用户看
+function customPathOf(uri) {
+  const s = (uri || "").replace(/^rclone:/, "");
+  const i = s.indexOf(":");
+  return (i < 0 ? s : s.slice(i + 1)).replace(/^\/+|\/+$/g, "");
+}
+// 自定义 rclone 远端：把粘贴的段落写成临时远端跑 lsd，测完即删
+async function testCustom() {
+  if (customTest.busy) return;
+  const f = repoModal.form;
+  customTest.busy = true;
+  customTest.msg = "";
+  try {
+    const r = await api("/api/rclone-test", {
+      method: "POST",
+      body: JSON.stringify({ conf_text: f.conf_text || "", remote: f.remote || "", path: f.uri || "" }),
+    });
+    customTest.ok = !!r.ok;
+    customTest.msg = r.ok ? "连接成功，列到 " + (r.dirs || 0) + " 个目录" : r.error || "连接失败";
+  } catch (e) { customTest.ok = false; customTest.msg = e.message; }
+  customTest.busy = false;
+}
+// 明文密码 → rclone 要求的口令密文，直接写回配置段的 pass 行
+async function obscurePass() {
+  if (customPass.busy || !customPass.plain) return;
+  const f = repoModal.form;
+  customPass.busy = true;
+  customPass.msg = "";
+  try {
+    const r = await api("/api/rclone-obscure", { method: "POST", body: JSON.stringify({ plain: customPass.plain }) });
+    if (r.error) { customPass.msg = r.error; return; }
+    let hit = false;
+    const lines = (f.conf_text || "").split("\n").map((l) => {
+      if (/^\s*(pass|password)\s*=/i.test(l)) { hit = true; return "pass = " + r.obscured; }
+      return l;
+    });
+    if (!hit) {
+      if (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+      lines.push("pass = " + r.obscured);
+    }
+    f.conf_text = lines.join("\n");
+    customPass.msg = hit ? "已替换配置段里的 pass 行" : "配置段里没有 pass 行，已追加到末尾";
+    customPass.plain = "";
+  } catch (e) { customPass.msg = e.message; }
+  customPass.busy = false;
+}
 function uriToParts(uri) {
   const s = (uri || "").replace(/^rclone:/, "");
   // WebDAV 直连：rclone:wd-xxxxxxxx:<子目录> → {cloud:"webdav", remote, subdir}
@@ -886,13 +935,16 @@ function openRepo(repo) {
   menuOpen.value = "";
   if (repo) {
     const parts = uriToParts(repo.uri);
-    const known = ["webdav", "local", "smb", "sftp"];
+    const known = ["webdav", "local", "smb", "sftp", "other"];
     Object.assign(repoModal.form, {
       id: repo.id, name: repo.name, password: "",
       cloud: known.includes(repo.cloud) ? repo.cloud : (parts ? parts.cloud : "other"),
       subdir: parts ? parts.subdir : "",
-      uri: (repo.cloud === "smb" || repo.cloud === "sftp") ? dirOfRepo(repo) : repo.uri,
+      // 自定义远端的界面只放路径；配置段含 token，不回显（留空即沿用已存的）
+      uri: repo.cloud === "other" ? customPathOf(repo.uri)
+        : ((repo.cloud === "smb" || repo.cloud === "sftp") ? dirOfRepo(repo) : repo.uri),
       remote: repo.remote || "",
+      conf_text: "",
       dav_url: repo.dav_url || "", dav_user: repo.dav_user || "", dav_pass: "", dav_vendor: repo.dav_vendor || "other", brand: repo.brand || "auto",
       local_path: repo.local_path || (repo.cloud === "local" ? repo.uri : ""),
       srv_host: repo.srv_host || "", srv_port: repo.srv_port || 0, srv_user: repo.srv_user || "",
@@ -900,10 +952,12 @@ function openRepo(repo) {
     });
     if (repo.cloud === "local") testLocal();
   } else {
-    Object.assign(repoModal.form, { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "" });
+    Object.assign(repoModal.form, { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "", conf_text: "" });
     davTest.ok = null; davTest.msg = "";
     localTest.ok = null; localTest.msg = "";
     srvTest.ok = null; srvTest.msg = "";
+    customTest.ok = null; customTest.msg = "";
+    customPass.plain = ""; customPass.msg = "";
   }
 }
 function onCloudChange() {
@@ -1033,6 +1087,9 @@ function setRepoType(t) {
   davTest.ok = null; davTest.msg = "";
   localTest.ok = null; localTest.msg = ""; localTest.isRepo = false; localTest.free = 0;
   srvTest.ok = null; srvTest.msg = "";
+  customTest.ok = null; customTest.msg = "";
+  customPass.plain = ""; customPass.msg = "";
+  if (t !== "other") f.conf_text = "";
   if (t !== "local") f.local_path = "";
   if (t !== "webdav") { f.dav_url = ""; f.dav_user = ""; f.dav_pass = ""; }
   if (t !== "smb" && t !== "sftp") {
@@ -1077,8 +1134,12 @@ async function saveRepo() {
     showToast("保存失败：WebDAV 地址与账号必填", "bad");
     return;
   }
+  if (f.cloud === "other" && !(f.conf_text || "").trim() && !f.remote) {
+    showToast("保存失败：请粘贴 rclone 配置段", "bad");
+    return;
+  }
   repoModal.saving = true;
-  repoModal.savingText = f.id ? "正在保存…" : (f.cloud === "local" ? "正在检测目录并初始化仓库…" : (f.cloud === "smb" || f.cloud === "sftp" ? "正在连接并初始化仓库…" : "正在保存连接…"));
+  repoModal.savingText = f.id ? "正在保存…" : (f.cloud === "local" ? "正在检测目录并初始化仓库…" : (f.cloud === "smb" || f.cloud === "sftp" || f.cloud === "other" ? "正在连接并初始化仓库…" : "正在保存连接…"));
   try {
     const r = await api("/api/repos", { method: "POST", body: JSON.stringify(f) });
     if (r.error) { showToast("保存失败：" + r.error, "bad"); return; }
@@ -4493,10 +4554,35 @@ const mHead = computed(() => {
               <div class="hint-box">该网盘通过 OpenList 中转连接，无需填写地址账号，直接保存即可。</div>
             </div>
           </template>
-          <label class="fld" v-else>
-            <span>rclone URI</span>
-            <input v-model="repoModal.form.uri" class="mono" placeholder="rclone:远端名:路径" />
-          </label>
+          <template v-else>
+            <label class="fld">
+              <span>rclone 配置段</span>
+              <textarea v-model="repoModal.form.conf_text" class="mono" rows="7" @input="customTest.msg = ''"
+                placeholder="把 rclone.conf 里 [远端名] 那一整段粘进来：&#10;&#10;[my-s3]&#10;type = s3&#10;provider = Other&#10;access_key_id = ...&#10;secret_access_key = ..."></textarea>
+              <div class="fld-hint">在任意装了 rclone 的机器上跑 <code>rclone config</code> 生成，或直接复制已有 <code>rclone.conf</code> 里的段落。编辑时留空即沿用已保存的配置（里面有 token，不回显）。</div>
+            </label>
+            <div class="fld">
+              <span>密码是明文？</span>
+              <div class="inrow">
+                <input type="password" v-model="customPass.plain" autocomplete="new-password" placeholder="填明文，转成 rclone 要求的口令密文" />
+                <button type="button" class="btn ghost" :disabled="customPass.busy || !customPass.plain" @click="obscurePass">{{ customPass.busy ? "转换中…" : "转成密文" }}</button>
+              </div>
+              <div class="fld-hint">{{ customPass.msg || "配置段里的 pass 必须是密文，写明文备份会在半夜失败。这里转完直接写回上面的 pass 行。" }}</div>
+            </div>
+            <label class="fld">
+              <span>远端路径</span>
+              <input v-model="repoModal.form.uri" class="mono" @input="customTest.msg = ''" placeholder="backup/restic（留空则只保存连接，建任务时再选目录）" />
+              <div class="fld-hint">相对于这个远端的路径，不写远端名、不带冒号</div>
+            </label>
+            <div class="fld">
+              <span>连接测试</span>
+              <div class="inrow">
+                <button type="button" class="btn ghost" :disabled="customTest.busy || (!(repoModal.form.conf_text || '').trim() && !repoModal.form.remote)" @click="testCustom">{{ customTest.busy ? "连接中…" : "测试连接" }}</button>
+                <span v-if="customTest.msg" :class="customTest.ok ? 'tst-ok' : 'tst-bad'">{{ customTest.msg }}</span>
+              </div>
+            </div>
+            <div class="hint-box">这一项一次性打开了 rclone 支持的存储：OneDrive、Google Drive、Backblaze B2、S3 兼容（R2 / MinIO / 腾讯云 COS）、FTP……只要 rclone 认，这里就能当仓库。测试会临时建一个远端真连一次，测完即删。</div>
+          </template>
         </div>
         <div v-if="repoModal.saving" class="saving-tip">
           <span class="spin"></span><span>{{ repoModal.savingText || "保存中…" }}</span>

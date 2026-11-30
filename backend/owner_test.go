@@ -132,11 +132,11 @@ func TestOwnerCloudRestrictions(t *testing.T) {
 
 func TestOwnerAssignedByServer(t *testing.T) {
 	mux := setupOwnerTest(t)
-	// b 伪造 owner=1000 新建 WebDAV 连接仓库（URI 以冒号结尾：纯连接，不触发 restic init）
-	code, out := call(mux, "1001", false, "POST", "/api/repos", `{"name":"新","cloud":"other","uri":"rclone:wd-new:","owner":1000}`)
+	// b 伪造 owner=1000 新建管理员专属的云盘仓库（天翼云盘走 ol 中转，普通用户不可自建）
+	code, out := call(mux, "1001", false, "POST", "/api/repos", `{"name":"新","cloud":"tianyi","uri":"rclone:ol:天翼云盘/x","owner":1000}`)
 	_ = out
-	if code != 403 { // 普通用户只能建 WebDAV；cloud=other 被拒
-		t.Fatalf("普通用户建非 WebDAV 仓库应被拒：%d", code)
+	if code != 403 { // 普通用户只能建 WebDAV / SMB / SFTP / 自定义 rclone / 本地
+		t.Fatalf("普通用户建天翼云盘仓库应被拒：%d", code)
 	}
 	cfgMu.Lock()
 	for _, r := range cfg.Repos {
@@ -146,7 +146,7 @@ func TestOwnerAssignedByServer(t *testing.T) {
 	}
 	cfgMu.Unlock()
 	// 管理员编辑 b 的仓库，归属不变
-	call(mux, "1000", true, "POST", "/api/repos", `{"id":"r-b","name":"改名","uri":"rclone:wd-b:b","cloud":"other","owner":1000}`)
+	call(mux, "1000", true, "POST", "/api/repos", `{"id":"r-b","name":"改名","uri":"b","cloud":"webdav","dav_url":"https://dav.example.com","dav_user":"u","owner":1000}`)
 	cfgMu.Lock()
 	defer cfgMu.Unlock()
 	if rp := findRepo("r-b"); rp == nil || rp.Owner != 1001 || rp.Name != "改名" {
@@ -168,4 +168,36 @@ func TestOwnerProgressHidesOthers(t *testing.T) {
 	if a["task_id"] != "t-admin" {
 		t.Fatalf("管理员应看到进度：%v", a)
 	}
+}
+
+// 编辑仓库时前端不带 inited（那是服务端才知道的事实），若被覆盖成 false，
+// 已初始化的仓库会被当成新仓库，下次建任务时再 init 一次必然失败。
+func TestEditRepoKeepsInited(t *testing.T) {
+	mux := setupOwnerTest(t)
+	cfgMu.Lock()
+	cfg.Repos = append(cfg.Repos, Repo{
+		ID: "r-init", Name: "已初始化", URI: "rclone:wd-init:a", Cloud: "webdav",
+		Remote: "wd-init", Inited: true, Owner: 1000,
+	})
+	cfgMu.Unlock()
+
+	code, out := call(mux, "1000", true, "POST", "/api/repos",
+		`{"id":"r-init","name":"改名","uri":"a","cloud":"webdav","dav_url":"https://dav.example.com","dav_user":"u"}`)
+	if code != 200 {
+		t.Fatalf("编辑已初始化仓库应当成功：%d %v", code, out)
+	}
+	cfgMu.Lock()
+	defer cfgMu.Unlock()
+	for _, r := range cfg.Repos {
+		if r.ID == "r-init" {
+			if !r.Inited {
+				t.Fatal("编辑后 Inited 被清掉了")
+			}
+			if r.Name != "改名" {
+				t.Fatalf("名称没改到：%s", r.Name)
+			}
+			return
+		}
+	}
+	t.Fatal("仓库不见了")
 }

@@ -185,7 +185,6 @@ func envAuthorizedPaths() []string {
 // authorizedPaths 当前生效的授权目录 = 平台启动时注入的环境变量快照。
 func authorizedPaths() []string { return envAuthorizedPaths() }
 
-
 // appName 当前应用名，由平台注入（TRIM_APPNAME），缺省用包名
 func appName() string {
 	if v := strings.TrimSpace(os.Getenv("TRIM_APPNAME")); v != "" {
@@ -658,8 +657,11 @@ type Repo struct {
 	SrvShare string `json:"srv_share,omitempty"` // 仅 SMB：共享名（拼在 URI 路径最前面）
 	// 仅 SFTP：私钥文件路径（与密码二选一）
 	SrvKeyFile string `json:"srv_key_file,omitempty"`
-	Inited     bool   `json:"inited,omitempty"` // restic init 已成功完成
-	Owner      int    `json:"owner,omitempty"`  // 创建者 UID，0 = 旧数据（归管理员），见 owner.go
+	// 自定义 rclone 远端（cloud=other）：用户粘贴的 rclone.conf 段落。
+	// 只在保存请求里出现，解析完立刻清空，绝不落进 config.json（里面有 token）
+	ConfText string `json:"conf_text,omitempty"`
+	Inited   bool   `json:"inited,omitempty"` // restic init 已成功完成
+	Owner    int    `json:"owner,omitempty"`  // 创建者 UID，0 = 旧数据（归管理员），见 owner.go
 }
 
 type Task struct {
@@ -1044,6 +1046,8 @@ func initFailHint(logPath string) string {
 	data, _ := os.ReadFile(logPath)
 	s := string(data)
 	switch {
+	case strings.Contains(s, "is it obscured") || strings.Contains(s, "input too short when revealing"):
+		return "配置段里的 pass 写成了明文，rclone 只认密文。回到编辑页点「转成密文」（或在有 rclone 的机器上跑 rclone obscure 生成）再保存"
 	case strings.Contains(s, "config file already exists"):
 		return "该云端目录下已存在一个加密仓库（可能是之前创建过的，密码与本仓库不一致）。请换一个云端目录名，或先在「云盘仓库」里删除旧仓库"
 	case strings.Contains(s, "wrong password"):
@@ -1943,8 +1947,8 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 		} else {
 			nr.Owner = ownerFor(ident)
 		}
-		if restricted(ident) && nr.Cloud != "webdav" && nr.Cloud != "local" && nr.Cloud != "smb" && nr.Cloud != "sftp" && !exists {
-			writeJSON(w, 403, map[string]string{"error": "普通用户只能添加自己的 WebDAV / SMB / SFTP 连接或本地目录"})
+		if restricted(ident) && nr.Cloud != "webdav" && nr.Cloud != "local" && nr.Cloud != "smb" && nr.Cloud != "sftp" && nr.Cloud != "other" && !exists {
+			writeJSON(w, 403, map[string]string{"error": "普通用户只能添加自己的 WebDAV / SMB / SFTP / 自定义 rclone 连接或本地目录"})
 			return
 		}
 		// 本机 / 外接硬盘：URI 就是绝对路径，不经过 rclone
@@ -2095,6 +2099,64 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 				nr.Inited = true
 			}
 		}
+		// 自定义 rclone 远端：用户自己粘贴一段 rclone.conf，我们只做校验与落盘。
+		// 覆盖面靠 rclone 本身——它认多少家，这里就能接多少家。
+		if nr.Cloud == "other" {
+			cfgMu.Lock()
+			if old := findRepo(nr.ID); old != nil {
+				nr = unmaskPassword(nr, old)
+				if strings.TrimSpace(nr.Remote) == "" {
+					nr.Remote = old.Remote // 编辑时只改路径、没重贴配置：沿用原远端
+				}
+			}
+			cfgMu.Unlock()
+			sub := customSubOf(nr.URI)
+			confText := strings.TrimSpace(nr.ConfText)
+			remote := strings.TrimSpace(nr.Remote)
+			if confText == "" && remote == "" {
+				writeJSON(w, 400, map[string]string{"error": "请粘贴 rclone.conf 里 [远端名] 那一整段配置"})
+				return
+			}
+			if confText == "" {
+				if !customNameRe.MatchString(remote) {
+					writeJSON(w, 400, map[string]string{"error": "远端名不合法，请重新粘贴配置段"})
+					return
+				}
+				if _, ok := readRcloneSections()[remote]; !ok {
+					writeJSON(w, 400, map[string]string{"error": "本地找不到这个远端的配置，请重新粘贴配置段"})
+					return
+				}
+			} else {
+				name, kvs, perr := parseRcloneSection(confText)
+				if perr != nil {
+					writeJSON(w, 400, map[string]string{"error": perr.Error()})
+					return
+				}
+				if remote == "" || !customNameRe.MatchString(remote) {
+					remote = customRemoteName(name)
+					if customRemoteTaken(remote, nr.ID) {
+						remote = remote + "-" + randomID()[:4]
+					}
+				}
+				if err := writeRcloneSection(remote, kvs); err != nil {
+					writeJSON(w, 500, map[string]string{"error": "写入 rclone 配置失败: " + err.Error()})
+					return
+				}
+				if nr.Name == "" {
+					nr.Name = customDefaultName(kvs, sub)
+				}
+			}
+			nr.Remote = remote
+			nr.URI = "rclone:" + remote + ":" + sub
+			nr.ConfText = "" // 里面有 token，绝不落盘
+			nr.LocalPath = ""
+			nr.DavURL, nr.DavUser, nr.DavPass, nr.DavVendor = "", "", "", ""
+			nr.SrvHost, nr.SrvPort, nr.SrvUser, nr.SrvPass, nr.SrvShare, nr.SrvKeyFile = "", 0, "", "", "", ""
+			// 纯连接（没有子路径）不 init，仓库在任务创建时才真正建
+			if sub == "" {
+				nr.Inited = true
+			}
+		}
 		if nr.URI == "" {
 			writeJSON(w, 400, map[string]string{"error": "参数不完整"})
 			return
@@ -2107,6 +2169,11 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if old := findRepo(nr.ID); old != nil {
 			nr = unmaskPassword(nr, old)
+			// init 结果只有服务端知道，前端编辑请求里没有这个字段。
+			// 不保留的话，「已初始化的仓库」会被当成新仓库，下次建任务时再 init 一次直接失败
+			if old.Inited {
+				nr.Inited = true
+			}
 			*old = nr
 		} else {
 			isNew = true
@@ -2187,6 +2254,12 @@ func deleteRepoByID(id string) error {
 
 	if !found {
 		return saveErr
+	}
+	// 顺手清掉只属于它的 rclone 段落。wd- / srv- / cus- 都是本应用生成的，
+	// 仓库没了段落留着只会堆垃圾（里面还可能存着用户粘进来的 token）。
+	// 不碰 [ol]：那是用户自己的 OpenList 配置，多个云盘仓库共用一段。
+	if removableRemoteName(target.Remote) && !remoteInUse(target.Remote) {
+		removeRcloneSection(target.Remote)
 	}
 	// 空壳判断：restic snapshots 为空（无备份数据）→ 视为残留半成品，purge 云端。
 	// 独立于锁外执行，rclone purge / restic snapshots 可能耗时较长，避免阻塞其他请求。
@@ -4835,9 +4908,11 @@ func registerRoutes(mux *http.ServeMux, base string) {
 	mux.HandleFunc(base+"/api/browse-cloud", browseCloudHandler)
 	mux.HandleFunc(base+"/api/mkdir-cloud", mkdirCloudHandler)
 	mux.HandleFunc(base+"/api/test-dav", testDavHandler)
-	mux.HandleFunc(base+"/api/srv-test", srvTestHandler) // SMB / SFTP 连接测试
+	mux.HandleFunc(base+"/api/srv-test", srvTestHandler)       // SMB / SFTP 连接测试
+	mux.HandleFunc(base+"/api/rclone-test", rcloneTestHandler) // 自定义 rclone 远端连接测试
+	mux.HandleFunc(base+"/api/rclone-obscure", obscureHandler) // 明文密码 → rclone obscure 密文
 	mux.HandleFunc(base+"/api/repos", reposHandler)
-	mux.HandleFunc(base+"/api/local-check", localCheckHandler) // 本地仓库目的地体检
+	mux.HandleFunc(base+"/api/local-check", localCheckHandler)  // 本地仓库目的地体检
 	mux.HandleFunc(base+"/api/repos/verify", repoVerifyHandler) // 防 base=="" 时歧义
 	mux.HandleFunc(base+"/api/repos/summary", repoSummaryHandler)
 	mux.HandleFunc(base+"/api/repos/", func(w http.ResponseWriter, r *http.Request) {

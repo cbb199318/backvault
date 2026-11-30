@@ -280,7 +280,7 @@ const dirs = [
 const routes = [
   [/^\/api\/status/, () => ({
     app: "encbackup",
-    version: "0.5.5",
+    version: "0.6.0",
     gateway: "",
     socket_mode: false,
     data_dir: "/vol1/@appdata/encbackup",
@@ -448,6 +448,9 @@ const routes = [
   [/^\/api\/import\/config/, () => ({ ok: true, repos: 4, tasks: 4 })],
   [/^\/api\/test-dav/, () => ({ ok: true, msg: "连接成功 · 可写 · 剩余 812 GB" })],
   [/^\/api\/srv-test/, () => ({ ok: true, dirs: 12 })],
+  // 自定义 rclone 远端：预览里假装已经连上，方便看界面
+  [/^\/api\/rclone-test/, () => ({ ok: true, dirs: 8 })],
+  [/^\/api\/rclone-obscure/, () => ({ obscured: "5Xc8vQ9mZkLbN2pR7tYu3WqA" })],
   [/^\/api\/mkdir-cloud/, () => ({ ok: true })],
   [/\/(run|stop|delete|restore|verify|password)$/, () => ({ ok: true, id: "j-new" })],
 ];

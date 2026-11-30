@@ -27,6 +27,7 @@ export const BRANDS = {
   smb: { label: "SMB 共享", logo: "", icon: "server" },
   sftp: { label: "SFTP", logo: "", icon: "server" },
   webdav: { label: "WebDAV", logo: "", icon: "server" },
+  custom: { label: "自定义 rclone", logo: "", icon: "settings" },
   other: { label: "云端", logo: "", icon: "cloud" },
 };
 
@@ -120,6 +121,7 @@ export function brandOf(repo) {
 
   if (looksLikeOpenList(repo)) return "openlist";
 
+  if (repo.cloud === "other") return "custom";
   return repo.cloud === "webdav" ? "webdav" : "other";
 }
 

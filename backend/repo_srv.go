@@ -151,9 +151,10 @@ func srvSubOf(uri, cloud string) string {
 	return sub
 }
 
-// cleanRcloneErr：rclone 的报错里混着时间戳和日志级别前缀，剥掉后拼成一句人看得懂的话
+// cleanRcloneErr：rclone 的报错里混着时间戳和日志级别前缀，剥掉后拼成一句人看得懂的话。
+// 有 ERROR/CRITICAL 行时只留这些——NOTICE 会先把 220 字的额度吃光，真正的错误被截掉。
 func cleanRcloneErr(s string) string {
-	var keep []string
+	var errs, rest []string
 	seen := map[string]bool{}
 	for _, line := range strings.Split(s, "\n") {
 		l := strings.TrimSpace(line)
@@ -164,7 +165,14 @@ func cleanRcloneErr(s string) string {
 		if len(l) > 20 && l[4] == '/' && l[7] == '/' && l[10] == ' ' {
 			l = strings.TrimSpace(l[20:])
 		}
-		for _, p := range []string{"CRITICAL:", "ERROR :", "ERROR:", "NOTICE:", "INFO :"} {
+		isErr := false
+		for _, p := range []string{"CRITICAL:", "ERROR :", "ERROR:"} {
+			if strings.HasPrefix(l, p) {
+				l = strings.TrimSpace(strings.TrimPrefix(l, p))
+				isErr = true
+			}
+		}
+		for _, p := range []string{"NOTICE:", "INFO :"} {
 			if strings.HasPrefix(l, p) {
 				l = strings.TrimSpace(strings.TrimPrefix(l, p))
 			}
@@ -173,9 +181,17 @@ func cleanRcloneErr(s string) string {
 			continue
 		}
 		seen[l] = true
-		keep = append(keep, l)
+		if isErr {
+			errs = append(errs, l)
+		} else {
+			rest = append(rest, l)
+		}
 	}
-	out := strings.Join(keep, "；")
+	pick := errs
+	if len(pick) == 0 {
+		pick = rest // 没有 ERROR 行（比如超时被 kill）：退回全部输出，总比空着强
+	}
+	out := strings.Join(pick, "；")
 	r := []rune(out)
 	if len(r) > 220 {
 		out = string(r[:220]) + "…"
