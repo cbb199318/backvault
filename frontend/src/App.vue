@@ -146,6 +146,8 @@ function statusInfo(t) {
         (t.last_bytes ? " / " + fmtBytes(t.last_bytes) : "") +
         (t.last_duration_sec ? " · 用时 " + fmtDuration(t.last_duration_sec) : "") : ""),
     };
+  if (t.last_status === "partial")
+    return { cls: "partial", badge: "warn", text: "部分成功 " + fmtShort(t.last_run_at), detail: t.last_message || "" };
   if (t.last_status === "failed")
     return { cls: "failed", badge: "warn", text: "备份失败 " + fmtShort(t.last_run_at), detail: t.last_message || "" };
   if (t.last_status === "stopped")
@@ -341,10 +343,10 @@ function openSheet(t) {
 // 新建/编辑任务向导
 // ---------------------------------------------------------------------------
 const wiz = reactive({
-  show: false, editing: null, copy: false, saving: false, openRule: false, openPlan: false, openKeep: false, openAdv: false,
+  show: false, editing: null, copy: false, saving: false, openRule: false, openPlan: false, openKeep: false, openIncr: false, openAdv: false,
   form: {
     id: "", name: "", paths: [], excludes: "", repo_id: "",
-    sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, enabled: true,
+    sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, ignore_ctime: false, enabled: true,
     daily_days: 1, weekly_days: [1], monthly_days: [1],
     password: "", showPass: false,
   },
@@ -353,7 +355,7 @@ function openWizard(task) {
   wiz.editing = !!task;
   wiz.copy = false;
   wiz.show = true;
-  wiz.openRule = false; wiz.openPlan = false; wiz.openKeep = false; wiz.openAdv = false;
+  wiz.openRule = false; wiz.openPlan = false; wiz.openKeep = false; wiz.openIncr = false; wiz.openAdv = false;
   menuOpen.value = "";
   sheet.show = false;
   if (task) {
@@ -366,6 +368,7 @@ function openWizard(task) {
       dest_subdir: parts ? parts.subdir : (task.dest_subdir || ""),
       sched_mode: task.sched_mode || "manual", daily_time: task.daily_time || "03:00",
       interval_hrs: task.interval_hrs || 24, keep_last: task.keep_last || 0,
+      ignore_ctime: !!task.ignore_ctime,
       daily_days: task.daily_days || 1,
       weekly_days: (task.weekly_days || []).length ? [...task.weekly_days] : [1],
       monthly_days: (task.monthly_days || []).length ? [...task.monthly_days] : [1],
@@ -376,7 +379,7 @@ function openWizard(task) {
     Object.assign(wiz.form, {
       id: "", name: "", paths: [], excludes: SYS_TMP_DEFAULT.join("\n"), repo_id: "",
       dest_cloud: "", dest_subdir: "",
-      sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, enabled: true,
+      sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, ignore_ctime: false, enabled: true,
       daily_days: 1, weekly_days: [1], monthly_days: [1],
       password: "", showPass: false,
     });
@@ -1058,10 +1061,10 @@ function closeLogs() {
   logTimer = null;
 }
 function sumChipCls(s) {
-  return s === "success" ? "ok" : s === "failed" ? "bad" : "run";
+  return s === "success" ? "ok" : s === "partial" ? "warn" : s === "failed" ? "bad" : "run";
 }
 function sumChipTxt(s) {
-  return s === "success" ? "✓ 成功" : s === "failed" ? "✕ 失败" : "⟳ 备份中";
+  return s === "success" ? "✓ 成功" : s === "partial" ? "⚠ 部分成功" : s === "failed" ? "✕ 失败" : "⟳ 备份中";
 }
 
 // ---------------------------------------------------------------------------
@@ -2002,6 +2005,7 @@ function pickHist(it) {
 }
 function histStatusCls(s) {
   if (s === "success") return "ok";
+  if (s === "partial") return "warn";
   if (s === "failed") return "bad";
   if (s === "running") return "run";
   return "gray";
@@ -2009,6 +2013,7 @@ function histStatusCls(s) {
 function histStatusTxt(it) {
   const s = it.status;
   if (s === "success") return it.kind === "restore" ? "完成" : "成功";
+  if (s === "partial") return "部分成功";
   if (s === "failed") return "失败";
   if (s === "running") return it.kind === "restore" ? "进行中" : "备份中";
   if (s === "stopped") return "已停止";
@@ -2217,9 +2222,10 @@ function within30d(time) {
 const bak30 = computed(() => histBackups.value.filter((x) => within30d(x.time)));
 const rst30 = computed(() => histRestores.value.filter((x) => within30d(x.time)));
 const bak30Rate = computed(() => {
-  const done = bak30.value.filter((x) => x.status === "success" || x.status === "failed");
+  const done = bak30.value.filter((x) => x.status === "success" || x.status === "partial" || x.status === "failed");
   if (!done.length) return null;
-  return (done.filter((x) => x.status === "success").length / done.length) * 100;
+  // partial 也算成功（快照已生成，只有个别文件读不了）
+  return (done.filter((x) => x.status === "success" || x.status === "partial").length / done.length) * 100;
 });
 
 // 历史页横幅文案：近 30 天有失败则转 warn
@@ -2262,6 +2268,28 @@ const overview = computed(() => {
     snaps: rp.list.some((r) => r.cached) ? rp.list.reduce((a, r) => a + (r.count || 0), 0) : null,
   };
 });
+// 备份用户可读性自检（后端启动时后台扫一遍，见 backend/accesscheck.go）
+const accessWarn = computed(() => {
+  const ac = status.value && status.value.access_check;
+  if (!ac || ac.skipped) return null;
+  if (ac.running) return { tone: "info", text: "正在自检文件读取权限…" };
+  if (ac.unreadable > 0) {
+    const n = Number(ac.unreadable).toLocaleString();
+    return {
+      tone: "warn",
+      text: `有 ${n} 个文件当前备份用户读不了（共扫描 ${Number(ac.scanned || 0).toLocaleString()} 个），这些文件不会进快照`,
+    };
+  }
+  return null;
+});
+function openAccessCheck() {
+  const ac = (status.value && status.value.access_check) || {};
+  const names = (ac.samples || []).slice(0, 3).map((p) => String(p).split("/").filter(Boolean).pop());
+  showToast(names.length ? "读不了的文件示例：" + names.join("、") : "没有发现权限问题", "bad");
+  // 顺手触发一次重扫，12 小时内只跑一次的是启动自检，这里手动刷新不受限制
+  api("/api/access-check", { method: "POST" }).catch(() => {});
+}
+
 // "2026-11-09 04:00:12" → "今天 04:00" / "11-02 07:40"
 function fmtNextRunOrShort(s) {
   const d = new Date(s.replace(" ", "T"));
@@ -2274,14 +2302,14 @@ function fmtNextRunOrShort(s) {
 // 任务最近 10 次结果条（旧 → 新，不足 10 次用灰格补齐）
 function taskSpark(t) {
   const runs = histBackups.value.filter((x) => x.task_id === t.id).slice(0, 10).reverse();
-  const cls = (s) => (s === "success" ? "ok" : s === "failed" ? "f" : s === "running" ? "r" : "n");
+  const cls = (s) => (s === "success" ? "ok" : s === "partial" ? "p" : s === "failed" ? "f" : s === "running" ? "r" : "n");
   const out = runs.map((x) => ({ c: cls(x.status), tip: `${x.time} ${histStatusTxt(x)}` }));
   while (out.length < 10) out.unshift({ c: "e", tip: "" });
   return out;
 }
 function taskTagCls(t) {
   const c = statusInfo(t).cls;
-  return c === "success" ? "ok" : c === "failed" ? "warn" : c === "running" ? "run" : "gray";
+  return c === "success" ? "ok" : c === "partial" || c === "failed" ? "warn" : c === "running" ? "run" : "gray";
 }
 
 // 快照页统计
@@ -2914,6 +2942,13 @@ const mHead = computed(() => {
               <div class="ov-kpi"><span>云端快照</span><b>{{ overview.snaps == null ? "—" : overview.snaps }}<small v-if="overview.snaps != null">个</small></b></div>
               <div class="ov-kpi"><span>近 30 天成功率</span><b :class="{ ok: bak30Rate != null && bak30Rate >= 90 }">{{ fmtRate(bak30Rate) }}<small v-if="bak30Rate != null">%</small></b></div>
             </div>
+          </div>
+
+          <!-- 权限自检提示：备份用户读不了的文件不会进快照，必须在跑之前就告诉用户 -->
+          <div class="upd-bar" v-if="accessWarn" :class="'tone-' + accessWarn.tone" @click="openAccessCheck">
+            <Icon name="alert-circle" :size="16" />
+            <span>{{ accessWarn.text }}</span>
+            <span class="upd-bar-go">查看<Icon name="chevron-right" :size="14" /></span>
           </div>
 
           <!-- 任务表格（桌面） -->
@@ -4117,7 +4152,7 @@ const mHead = computed(() => {
               </div>
 
               <!-- 保留快照数 -->
-              <div class="opt-row last" :class="{ open: wiz.openKeep }" @click="wiz.openKeep = !wiz.openKeep">
+              <div class="opt-row" :class="{ open: wiz.openKeep }" @click="wiz.openKeep = !wiz.openKeep">
                 <span>保留快照数</span>
                 <em>{{ wiz.form.keep_last > 0 ? "最近 " + wiz.form.keep_last + " 份" : "永久保留" }}</em>
                 <i class="arr" :class="{ up: wiz.openKeep }"></i>
@@ -4133,6 +4168,20 @@ const mHead = computed(() => {
                   <span>自定义数量（0 = 永久保留）</span>
                   <input type="number" v-model="wiz.form.keep_last" min="0" />
                 </label>
+              </div>
+
+              <!-- 增量优化 -->
+              <div class="opt-row last" :class="{ open: wiz.openIncr }" @click="wiz.openIncr = !wiz.openIncr">
+                <span>增量优化</span>
+                <em>{{ wiz.form.ignore_ctime ? "按内容判断（快）" : "标准判断" }}</em>
+                <i class="arr" :class="{ up: wiz.openIncr }"></i>
+              </div>
+              <div class="opt-body" v-if="wiz.openIncr">
+                <label class="fld row slim">
+                  <input type="checkbox" v-model="wiz.form.ignore_ctime" />
+                  <span>内容未变则跳过（忽略 ctime）</span>
+                </label>
+                <div class="hint-box">批量改权限或加 ACL 会让所有文件的 <b>ctime</b> 变化，备份就会把每个文件重新读一遍（内容没变，但本地要全量扫）。勾选后改为只看大小 + 修改时间，这种场景下几分钟跑完。仅建议在刚改过权限后临时打开。</div>
               </div>
 
             </div>
@@ -5243,6 +5292,8 @@ html.scroll-locked body {
 
 /* ---- 方案B 单页表单：飞牛式分区 + 内联展开 ---- */
 .modal-body.single { padding-bottom: 8px; }
+/* 任务弹窗也是 .modal.tall，但它要整体滚动（上面那条 overflow:hidden 是给目录选择用的） */
+.modal.tall .modal-body.single { display: block; overflow-y: auto; }
 .sec { margin-bottom: 18px; }
 .sec-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
 .sec-head b { font-size: 14.5px; color: var(--t1); }
@@ -5548,6 +5599,7 @@ html.scroll-locked body {
 .lg-chip { font-size: 11px; padding: 3px 9px; border-radius: 20px; font-weight: 600; flex-shrink: 0; }
 .lg-chip.ok { background: var(--c-green-50); color: var(--c-green); }
 .lg-chip.bad { background: var(--c-red-50); color: var(--c-red); }
+.lg-chip.warn { background: var(--c-orange-50); color: var(--c-orange); }
 .lg-chip.run { background: var(--c-blue-50); color: var(--c-blue); }
 .sum-pct { font-weight: 700; color: var(--c-blue); font-variant-numeric: tabular-nums; }
 .log-oneline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 12px 16px; font-size: 13.5px; border-bottom: 1px solid var(--sep); }
@@ -5829,6 +5881,7 @@ html.scroll-locked body {
 .hi-st { font-size: 10.5px; font-weight: 700; padding: 1.5px 7px; border-radius: 5px; flex: none; }
 .hi-st.ok { background: var(--c-green-50); color: var(--c-green); }
 .hi-st.bad { background: var(--c-red-50); color: var(--c-red); }
+.hi-st.warn { background: var(--c-orange-50); color: var(--c-orange); }
 .hi-st.run { background: var(--c-blue-50); color: var(--c-blue); }
 .hi-st.gray { background: var(--fill); color: var(--t2); }
 
@@ -6027,6 +6080,7 @@ html.scroll-locked body {
 .spark { display: flex; gap: 3px; align-items: center; height: 22px; }
 .spark i { width: 6px; height: 18px; border-radius: 2px; background: var(--c-green); opacity: .85; }
 .spark i.f { background: var(--c-red); }
+.spark i.p { background: var(--c-orange); }
 .spark i.r { background: var(--c-blue); }
 .spark i.n { background: var(--t4); }
 .spark i.e { background: var(--fill); opacity: 1; }
@@ -6138,6 +6192,7 @@ html.scroll-locked body {
 .hi-st { font-size: 12px; font-weight: 400; padding: 0 8px; line-height: 20px; border-radius: 4px; }
 .hi-st.ok { background: var(--c-green-50); color: var(--c-green); }
 .hi-st.bad { background: var(--c-red-50); color: var(--c-red); }
+.hi-st.warn { background: var(--c-orange-50); color: var(--c-orange); }
 .hi-st.run { background: var(--c-blue-50); color: var(--c-blue); }
 .hd-top b { font-size: 16px; }
 .hi-kv { font-size: 13px; line-height: 1.6; padding: 7px 0; border-bottom: 1px dashed var(--ln); }
@@ -6293,6 +6348,7 @@ html.scroll-locked body {
 .hi-ic { width: 32px; height: 32px; border-radius: 8px; flex: none; display: flex; align-items: center; justify-content: center; }
 .hi-ic.k-ok { background: var(--c-green-50); color: var(--c-green); }
 .hi-ic.k-bad { background: var(--c-red-50); color: var(--c-red); }
+.hi-ic.k-warn { background: var(--c-orange-50); color: var(--c-orange); }
 .hi-ic.k-run { background: var(--c-blue-50); color: var(--c-blue); }
 .hi-ic.k-gray { background: var(--fill); color: var(--t3); }
 .hi-main { flex: 1; min-width: 0; }

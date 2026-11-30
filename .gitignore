@@ -25,6 +25,7 @@ frontend/dist/
 *.tmp
 .idea/
 .vscode/
+.claude/
 
 # fpk 布局中的前端产物（build.sh 会重新生成）
 encbackup/app/server/public/

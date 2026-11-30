@@ -602,6 +602,7 @@ type Task struct {
 	WeeklyDays   []int    `json:"weekly_days"`  // weekly: 0=周日 … 6=周六
 	MonthlyDays  []int    `json:"monthly_days"` // monthly: 1-31，-1=末天
 	KeepLast     int      `json:"keep_last"`    // restic forget --keep-last, 0=不清理
+	IgnoreCtime  bool     `json:"ignore_ctime"` // 内容未变则跳过：判定文件是否变化时不看 ctime（批量 chmod/setfacl 后避免全量重读）
 	Enabled      bool     `json:"enabled"`
 	CreatedAt    string   `json:"created_at"`
 	LastRunAt    string   `json:"last_run_at"`
@@ -1095,6 +1096,14 @@ type resticStatus struct {
 	FilesUnmodified     int64    `json:"files_unmodified"`
 	Code                int64    `json:"code"`
 	Message             string   `json:"message"`
+	// message_type=error 时携带：item 为出问题的路径，error.message 为原因
+	Item   string     `json:"item"`
+	During string     `json:"during"`
+	Error  *resticErr `json:"error"`
+}
+
+type resticErr struct {
+	Message string `json:"message"`
 }
 
 type runResult struct {
@@ -1104,6 +1113,18 @@ type runResult struct {
 	Err        error
 	ErrOutput  string
 	Stopped    bool // 手动停止（区别于真实失败）
+	// ExitCode 为 restic 进程退出码；3 = 备份完成但有文件读不了（部分成功）
+	ExitCode int
+	// Unreadable 记录 restic 报出的读取失败路径（message_type=error 的 item），最多 maxUnreadableReport 个
+	Unreadable []string
+}
+
+// maxUnreadableReport：单次运行最多记录的不可读路径数，避免病态目录把内存吃光
+const maxUnreadableReport = 200
+
+// partialOK：restic 退出码 3 且快照已经生成 —— 数据已备份，只是有文件读不了
+func (r runResult) partialOK() bool {
+	return r.ExitCode == 3 && r.SnapshotID != ""
 }
 
 // runRestic 执行一条 restic 命令，逐行解析 --json 输出更新进度，日志写入 writer。
@@ -1156,6 +1177,12 @@ func runRestic(repo *Repo, args []string, logFile *os.File, stop chan struct{}, 
 				res.SnapshotID = st.SnapshotID
 				res.Files = st.TotalFilesProcessed
 				res.Bytes = st.TotalBytesProcessed
+			case "error":
+				// restic 每个读失败的文件都会发一条 message_type=error（带 item 路径），
+				// 这正是 exit 3 的来源，收下来才能在界面上直接说是哪个文件
+				if st.Item != "" && len(res.Unreadable) < maxUnreadableReport {
+					res.Unreadable = append(res.Unreadable, st.Item)
+				}
 			}
 			stateMu.Unlock()
 		}
@@ -1170,6 +1197,12 @@ func runRestic(repo *Repo, args []string, logFile *os.File, stop chan struct{}, 
 		res.Err = err
 		if res.Err != nil {
 			res.ErrOutput = res.Err.Error()
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				res.ExitCode = ee.ExitCode()
+			} else {
+				res.ExitCode = 1
+			}
 		}
 		return res
 	case <-stop:
@@ -1189,6 +1222,28 @@ func runRestic(repo *Repo, args []string, logFile *os.File, stop chan struct{}, 
 // ---------------------------------------------------------------------------
 
 func logDir() string { return filepath.Join(varDir(), "logs") }
+
+// buildBackupArgs：拼 restic backup 的参数（限速等运行时项由调用方追加）
+func buildBackupArgs(t *Task) []string {
+	args := []string{"backup", "--json"}
+	// 打任务标签：仓库 Tab 靠它精确归属快照（历史快照没有 tag，读取时按路径兜底）
+	if t.ID != "" {
+		args = append(args, "--tag", "task:"+t.ID)
+	}
+	args = append(args, t.Paths...)
+	for _, ex := range t.Excludes {
+		if ex != "" {
+			args = append(args, "--exclude", ex)
+		}
+	}
+	// 增量优化：只按大小 + mtime 判断文件是否变化。
+	// 批量改权限 / 加 ACL 会改动 ctime，restic 默认据此判定「文件变了」，
+	// 会导致每个文件都被重读重算哈希（内容没变仍会去重，但本地要全量读一遍）。
+	if t.IgnoreCtime {
+		args = append(args, "--ignore-ctime")
+	}
+	return args
+}
 
 func runTask(t *Task) error {
 	repo := findRepo(t.RepoID)
@@ -1285,16 +1340,9 @@ func runTask(t *Task) error {
 	}
 
 	// 备份
-	args := []string{"backup", "--json"}
-	// 打任务标签：仓库 Tab 靠它精确归属快照（历史快照没有 tag，读取时按路径兜底）
-	if t.ID != "" {
-		args = append(args, "--tag", "task:"+t.ID)
-	}
-	args = append(args, t.Paths...)
-	for _, ex := range t.Excludes {
-		if ex != "" {
-			args = append(args, "--exclude", ex)
-		}
+	args := buildBackupArgs(t)
+	if t.IgnoreCtime {
+		fmt.Fprintf(lf, "[info] 已启用 --ignore-ctime：仅按大小与修改时间判断文件是否变化\n")
 	}
 	if kb := uploadLimitNow(time.Now()); kb > 0 {
 		args = append(args, "--limit-upload", strconv.Itoa(kb))
@@ -1319,15 +1367,24 @@ func runTask(t *Task) error {
 		}
 		return nil
 	}
-	if res.Stopped {
+	switch {
+	case res.Stopped:
 		lt.LastStatus = "stopped"
 		lt.LastMessage = "已手动停止"
-	} else if res.Err != nil {
+	case res.Err != nil && !res.partialOK():
 		lt.LastStatus = "failed"
 		lt.LastMessage = res.Err.Error()
-	} else {
-		lt.LastStatus = "success"
-		lt.LastMessage = fmt.Sprintf("新增快照 %s：%d 个文件 / %s", shortID(res.SnapshotID), res.Files, humanBytes(res.Bytes))
+	default:
+		// success 与 partial 共用同一套记账：快照已经生成，统计/保留策略都要照常走
+		snapSum := fmt.Sprintf("新增快照 %s：%d 个文件 / %s", shortID(res.SnapshotID), res.Files, humanBytes(res.Bytes))
+		if res.Err != nil {
+			// exit 3：数据已备份，但有文件读不了（典型原因是应用用户对源文件没有读权限）
+			lt.LastStatus = "partial"
+			lt.LastMessage = "部分成功 · " + snapSum + " · " + unreadableSummary(res.Unreadable)
+		} else {
+			lt.LastStatus = "success"
+			lt.LastMessage = snapSum
+		}
 		lt.LastDoneAt = time.Now().Format("2006-01-02 15:04:05")
 		lt.LastFiles = res.Files
 		lt.LastBytes = res.Bytes
@@ -1349,12 +1406,48 @@ func runTask(t *Task) error {
 	runLog = ""
 	stateMu.Unlock()
 
-	if res.Err != nil {
+	// partial 也算跑完：快照存在，快照缓存要刷新，但调用方不该收到错误
+	if res.Err != nil && !res.partialOK() {
 		return res.Err
 	}
 	// 备份成功（含 forget/prune 之后）异步刷新快照缓存，保证还原页时间线与云盘一致
 	go func(rp Repo) { refreshSnapCache(&rp) }(*repo)
 	return nil
+}
+
+// permissionDeniedPath：从 restic 的纯文本输出里抠出 "open <path>: permission denied" 的路径
+func permissionDeniedPath(line string) (string, bool) {
+	if !strings.Contains(line, "permission denied") {
+		return "", false
+	}
+	s := strings.TrimSpace(strings.TrimPrefix(line, "open "))
+	if i := strings.Index(s, ": "); i > 0 {
+		s = s[:i]
+	}
+	s = strings.TrimSpace(s)
+	// 只认绝对路径，避免把 "Fatal: ... permission denied" 这类整句当成文件名
+	if !strings.HasPrefix(s, "/") {
+		return "", false
+	}
+	return s, true
+}
+
+// unreadableSummary：把「哪些文件读不了」压成一句人话，界面/历史都复用它
+func unreadableSummary(files []string) string {
+	if len(files) == 0 {
+		return "有文件无法读取（权限不足），其余已备份 · 详情见日志"
+	}
+	const show = 3
+	s := fmt.Sprintf("无法读取 %d 个文件：", len(files))
+	head := files
+	if len(head) > show {
+		head = head[:show]
+	}
+	s += strings.Join(head, "、")
+	if len(files) > show {
+		s += fmt.Sprintf(" 等 %d 个", len(files))
+	}
+	return s
 }
 
 func shortID(id string) string {
@@ -1659,6 +1752,7 @@ func statusHandler(gateway string) http.HandlerFunc {
 			"running_task":   runID,
 			"run_user":       runUserName(),
 			"data_error":     dataError(),
+			"access_check":   accessCheckSnapshot(),
 		})
 	}
 }
@@ -2275,13 +2369,14 @@ type logNode struct {
 
 // logSummary：精简日志视图的结构化结果
 type logSummary struct {
-	Status    string    `json:"status"`     // success | failed | running
-	Title     string    `json:"title"`      // 如 "10-26 17:00 的备份"
-	OneLine   string    `json:"one_line"`   // 一行结果："12,846 个文件 · 13.5 GB · 用时 18 分"
-	Percent   float64   `json:"percent"`    // 运行中时的进度（0-100）
-	Speed     string    `json:"speed"`      // 运行中时的速度（可选）
-	Nodes     []logNode `json:"nodes"`      // 关键节点时间轴
-	ErrDetail string    `json:"err_detail"` // 失败时的原始错误详情（可折叠）
+	Status     string    `json:"status"`               // success | partial | failed | running
+	Title      string    `json:"title"`                // 如 "10-26 17:00 的备份"
+	OneLine    string    `json:"one_line"`             // 一行结果："12,846 个文件 · 13.5 GB · 用时 18 分"
+	Percent    float64   `json:"percent"`              // 运行中时的进度（0-100）
+	Speed      string    `json:"speed"`                // 运行中时的速度（可选）
+	Nodes      []logNode `json:"nodes"`                // 关键节点时间轴
+	ErrDetail  string    `json:"err_detail"`           // 失败时的原始错误详情（可折叠）
+	Unreadable []string  `json:"unreadable,omitempty"` // partial：读失败的文件（最多 20 个）
 }
 
 // parseLogSummary：解析 restic 日志文件，提取精简结果 + 关键节点。
@@ -2305,6 +2400,8 @@ func parseLogSummary(data []byte, running bool, fileTime time.Time) logSummary {
 		warnSeen       bool
 		warnCount      int64
 		exitMsg        string
+		exitCode       int
+		unreadable     []string
 		lastPct        float64
 		lastSpeed      float64
 		lastBytes      int64
@@ -2322,6 +2419,10 @@ func parseLogSummary(data []byte, running bool, fileTime time.Time) logSummary {
 			// 非 JSON 行（如 "Fatal: ..." 纯文本错误）
 			if strings.Contains(trimmed, "Fatal:") && exitMsg == "" {
 				exitMsg = trimmed
+			}
+			// restic 也会把 "open <path>: permission denied" 直接打到 stderr
+			if p, ok := permissionDeniedPath(trimmed); ok && len(unreadable) < maxUnreadableReport {
+				unreadable = append(unreadable, p)
 			}
 			continue
 		}
@@ -2369,20 +2470,28 @@ func parseLogSummary(data []byte, running bool, fileTime time.Time) logSummary {
 			}
 		case "exit_error":
 			exitMsg = st.Message
+			exitCode = int(st.Code)
 			if exitMsg == "" {
 				exitMsg = "restic 退出码 " + strconv.FormatInt(st.Code, 10)
 			}
 		case "error":
+			if st.Item != "" && len(unreadable) < maxUnreadableReport {
+				unreadable = append(unreadable, st.Item)
+			}
 			if st.Message != "" && exitMsg == "" {
 				exitMsg = st.Message
 			}
 		}
 	}
 
-	// 状态判定
+	// 状态判定：exit 3 且已有 summary = 快照生成成功，只是有文件读不了 → partial
 	if running {
 		s.Status = "running"
-	} else if exitMsg != "" || !hasSummary {
+	} else if exitMsg == "" && hasSummary {
+		s.Status = "success"
+	} else if exitCode == 3 && hasSummary {
+		s.Status = "partial"
+	} else {
 		s.Status = "failed"
 	}
 
@@ -2447,7 +2556,7 @@ func parseLogSummary(data []byte, running bool, fileTime time.Time) logSummary {
 		}
 		s.Nodes = append(s.Nodes, logNode{Time: clock(base), Type: "fail", Msg: friendlyErr(exitMsg)})
 		s.ErrDetail = exitMsg
-	default: // success
+	case "success", "partial":
 		s.Title = dateTitle(backupStart) + " 的备份"
 		if backupStart.IsZero() {
 			s.Title = dateTitle(backupEnd) + " 的备份"
@@ -2462,6 +2571,22 @@ func parseLogSummary(data []byte, running bool, fileTime time.Time) logSummary {
 		}
 		if totalDur > 0 {
 			parts = append(parts, "用时 "+humanDur(totalDur))
+		}
+		if s.Status == "partial" {
+			// exit 3：快照已生成，但有文件读不了 —— 首行就得让用户看到，而不是只藏在日志里
+			s.Unreadable = unreadable
+			if len(s.Unreadable) > 20 {
+				s.Unreadable = s.Unreadable[:20]
+			}
+			parts = append([]string{"部分成功"}, parts...)
+			if len(unreadable) > 0 {
+				parts = append(parts, fmt.Sprintf("%d 个文件无法读取", len(unreadable)))
+			}
+			if len(unreadable) > 0 {
+				s.ErrDetail = strings.Join(unreadable, "\n")
+			} else {
+				s.ErrDetail = exitMsg
+			}
 		}
 		s.OneLine = strings.Join(parts, " · ")
 		// 节点（按时间顺序：开始 → 上传 → 警告 → 完成）
@@ -2480,10 +2605,23 @@ func parseLogSummary(data []byte, running bool, fileTime time.Time) logSummary {
 		if warnSeen {
 			s.Nodes = append(s.Nodes, logNode{Time: clock(backupStart), Type: "warn", Msg: fmt.Sprintf("%s 个文件无法读取，已跳过", formatInt(warnCount))})
 		}
+		if s.Status == "partial" {
+			msg := "有文件无法读取，已跳过"
+			if len(unreadable) > 0 {
+				msg = fmt.Sprintf("%d 个文件无法读取，已跳过（如 %s）", len(unreadable), unreadable[0])
+			}
+			s.Nodes = append(s.Nodes, logNode{Time: clock(backupEnd), Type: "warn", Msg: msg})
+		}
 		if !backupEnd.IsZero() {
 			msg := "备份完成，快照已写入云端"
 			if snapID != "" {
 				msg += "（" + shortID(snapID) + "）"
+			}
+			if s.Status == "partial" {
+				msg = "其余文件已写入云端"
+				if snapID != "" {
+					msg += "（" + shortID(snapID) + "）"
+				}
 			}
 			s.Nodes = append(s.Nodes, logNode{Time: clock(backupEnd), Type: "done", Msg: msg})
 		}
@@ -2501,6 +2639,10 @@ func friendlyErr(msg string) string {
 	switch {
 	case msg == "":
 		return "备份失败"
+	case strings.Contains(msg, "at least one source file could not be read"):
+		return "部分文件无法读取（权限不足），其余已备份"
+	case strings.Contains(msg, "405 Method Not Allowed") || strings.Contains(msg, "Method Not Allowed"):
+		return "云盘拒绝写入（405），多见于 115 经 OpenList 代理：重启 OpenList 或改用「115 Open」驱动后重试"
 	case strings.Contains(msg, "wrong password") || strings.Contains(msg, "no key found"):
 		return "仓库密码错误，无法连接云端"
 	case strings.Contains(msg, "already locked") || strings.Contains(msg, "unable to create lock"):
@@ -4581,6 +4723,7 @@ func registerRoutes(mux *http.ServeMux, base string) {
 		tasksHandler(w, r)
 	})
 	mux.HandleFunc(base+"/api/history", historyHandler)
+	mux.HandleFunc(base+"/api/access-check", accessCheckHandler) // 备份用户可读性自检
 	registerSettingsRoutes(mux, base)
 	registerUpdateRoutes(mux, base)
 	mux.HandleFunc(base+"/api/restores", restoresHandler)
@@ -4716,7 +4859,6 @@ func main() {
 
 	gateway := env("GATEWAY_PREFIX", "/app/encbackup")
 	prefix := strings.TrimSuffix(gateway, "/")
-
 	mux := http.NewServeMux()
 	registerRoutes(mux, "")
 	registerRoutes(mux, prefix)
@@ -4749,6 +4891,9 @@ func main() {
 	go scheduler()
 	// 授权目录热更新：管理员在应用中心改完勾选，几秒内自动生效，无需重启
 	go authWatcher()
+	// 启动自检：统计备份用户读不了的文件（缓存 12 小时，后台跑不阻塞启动）
+	loadAccessCheck()
+	startAccessCheck(false)
 	// 在线更新：试运行转正 + 定时检查新版本（只检查不安装）
 	go confirmTrial()
 	go autoCheckLoop()
