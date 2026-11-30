@@ -2966,7 +2966,11 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 		Name  string `json:"name"`
 		Count int    `json:"count"`
 		Mtime int64  `json:"mtime"`
+		// 云盘挂载点（FUSE）：能当备份来源，不能当仓库目标
+		ReadOnly bool   `json:"ro,omitempty"`
+		FS       string `json:"fs,omitempty"`
 	}
+	mounts := readMounts()
 	var dirs []dirInfo
 	for _, e := range entries {
 		name := e.Name()
@@ -2990,6 +2994,11 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 		info := dirInfo{Name: name, Count: -1}
 		if fi, err := e.Info(); err == nil {
 			info.Mtime = fi.ModTime().Unix()
+		}
+		// 云盘挂载点标注出来：界面要提示「只能当来源」，也避免用户把它选成仓库目录
+		if mp, ft := fuseIn(mounts, filepath.Join(req.Path, name)); mp != "" {
+			info.ReadOnly = true
+			info.FS = ft
 		}
 		if sub, err := os.ReadDir(filepath.Join(req.Path, name)); err == nil {
 			info.Count = len(sub)

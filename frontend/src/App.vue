@@ -4626,7 +4626,10 @@ const mHead = computed(() => {
                 <Icon class="fold-ic" name="folder" :size="30" />
                 <span class="nm">
                   <b>{{ d.name }}</b>
-                  <span class="sub">{{ volLabel(pathFull(d)) }} {{ fmtMtime(d.mtime) }}</span>
+                  <span class="sub">
+                    <em class="ro-tag" v-if="d.ro">云存储 · 只读</em>
+                    {{ volLabel(pathFull(d)) }} {{ fmtMtime(d.mtime) }}
+                  </span>
                 </span>
                 <i class="chev" v-if="d.count > 0" @click.stop="browseTo(pathFull(d))">›</i>
               </div>
@@ -5239,6 +5242,12 @@ html.scroll-locked body {
 .seg.grid2 { display: grid; grid-template-columns: 1fr 1fr; }
 .seg.grid2 button { width: 100%; }
 .seg.grid2 button.span2 { grid-column: 1 / -1; }
+/* 云盘挂载点标签：能当来源，不能当仓库目标 */
+.ro-tag {
+  font-style: normal; font-size: 10.5px; line-height: 1;
+  color: var(--c-orange); background: var(--c-orange-50);
+  border-radius: 5px; padding: 3px 5px; margin-right: 5px;
+}
 /* 冲突策略：2×2 卡片单选 */
 .conf-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
 .conf-card {

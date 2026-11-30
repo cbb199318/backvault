@@ -65,34 +65,53 @@ func parseOctal3(s string) (int, error) {
 	return v, nil
 }
 
-// fuseMountOf：判断路径是否落在 FUSE 挂载（云盘挂载点）上，返回挂载点与文件系统类型。
-//
-// 为什么单独判：restic 直接往 FUSE 挂载的云盘里写仓库，遇到锁文件与随机写会挂死
-// （OpenList / 115 那套已知坑）。这种路径只能当「备份源」，不能当「仓库目标」。
-func fuseMountOf(p string) (mount, fstype string) {
+// mountEntry 一条挂载记录
+type mountEntry struct {
+	Point  string
+	FSType string
+}
+
+// readMounts 读一次挂载表（目录列表要判很多条，不能每条都读一遍文件）
+func readMounts() []mountEntry {
 	data, err := os.ReadFile("/proc/self/mounts")
 	if err != nil {
-		return "", ""
+		return nil
 	}
-	best := -1
+	out := make([]mountEntry, 0, 32)
 	for _, line := range strings.Split(string(data), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 3 {
 			continue
 		}
-		mp := unescapeMount(f[1])
-		if !withinRoot(p, mp) {
+		out = append(out, mountEntry{Point: unescapeMount(f[1]), FSType: f[2]})
+	}
+	return out
+}
+
+// fuseIn：在给定的挂载表里找路径所属的挂载点；是 FUSE 就返回它
+func fuseIn(table []mountEntry, p string) (mount, fstype string) {
+	best := -1
+	for _, m := range table {
+		if !withinRoot(p, m.Point) {
 			continue
 		}
-		if len(mp) > best {
-			best = len(mp)
-			mount, fstype = mp, f[2]
+		if len(m.Point) > best {
+			best = len(m.Point)
+			mount, fstype = m.Point, m.FSType
 		}
 	}
 	if strings.HasPrefix(fstype, "fuse") {
 		return mount, fstype
 	}
 	return "", ""
+}
+
+// fuseMountOf：判断路径是否落在 FUSE 挂载（云盘挂载点）上，返回挂载点与文件系统类型。
+//
+// 为什么单独判：restic 直接往 FUSE 挂载的云盘里写仓库，遇到锁文件与随机写会挂死
+// （OpenList / 115 那套已知坑）。这种路径只能当「备份源」，不能当「仓库目标」。
+func fuseMountOf(p string) (mount, fstype string) {
+	return fuseIn(readMounts(), p)
 }
 
 // nearestExistingDir：目标目录可能还没创建，往上找到第一个存在的目录

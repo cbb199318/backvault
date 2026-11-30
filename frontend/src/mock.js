@@ -273,12 +273,14 @@ const dirs = [
   { name: "Documents", is_dir: true },
   { name: "Work", is_dir: true },
   { name: "Videos", is_dir: true },
+  // 云盘挂载点：只能当备份来源，不能当仓库目标（预览用）
+  { name: "CloudDrive", is_dir: true, ro: true, fs: "fuse.rclone" },
 ];
 
 const routes = [
   [/^\/api\/status/, () => ({
     app: "encbackup",
-    version: "0.5.3",
+    version: "0.5.5",
     gateway: "",
     socket_mode: false,
     data_dir: "/vol1/@appdata/encbackup",
