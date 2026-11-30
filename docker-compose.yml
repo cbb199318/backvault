@@ -4,10 +4,14 @@
 #   2. 把 ./backup-src 换成你实际要备份的目录（或删掉换成绝对路径挂载）
 #   3. docker compose up -d
 #   4. 浏览器访问 http://主机IP:5175，用 AUTH_USER/AUTH_PASS 登录
+#
+# 镜像：默认拉 GHCR 上的多架构镜像（amd64 / arm64 自动匹配宿主）。
+#       想自行构建：先 ./build.sh docker（会组装 dist/docker/amd64），
+#       再把 image 换成 backvault:latest 并取消 build 的注释。
 services:
   backvault:
-    build: .
-    image: backvault:latest
+    image: ghcr.io/cbb199318/backvault:latest
+    # build: .
     container_name: backvault
     restart: unless-stopped
     ports:

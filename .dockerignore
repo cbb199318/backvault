@@ -1,0 +1,24 @@
+# Docker 构建上下文：只保留镜像真正需要的东西。
+# dist/docker/<arch>/ 是 build.sh 或 CI 组装好的产物（服务端 + 引擎 + 前端）。
+
+.git
+.github
+.claude
+design
+scripts
+
+# 运行时数据与机密
+data
+backups
+backup-*
+*.key
+*.fpk
+*.log
+
+# 本地/中间产物
+frontend/node_modules
+frontend/dist
+dist/release
+encbackup/app
+
+.DS_Store

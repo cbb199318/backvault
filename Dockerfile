@@ -1,8 +1,13 @@
-# 加密备份 - Docker 镜像（自包含：Go 后端 + restic/rclone 引擎 + Web UI）
-# 无需宿主机安装任何额外工具。
+# 加密备份 - Docker 镜像（restic/rclone 引擎 + Go 后端 + Web UI）
 #
-# 构建（在本目录下执行，会先组装产物再打镜像）：
-#   ./build.sh docker
+# 多架构：镜像按目标架构读取 dist/docker/<arch>/。
+#   - docker build（单架构）：TARGETARCH 默认 amd64，读 dist/docker/amd64/
+#   - buildx --platform linux/amd64,linux/arm64：buildx 自动设置 TARGETARCH，
+#     两个架构分别读 dist/docker/amd64 与 dist/docker/arm64
+#
+# 产物由下面两处组装（不要在 Dockerfile 里编译，保持镜像层可复现、离线可建）：
+#   ./build.sh docker           本地 amd64
+#   .github/workflows/docker.yml  CI 双架构 + 推 GHCR
 #
 # 运行示例：
 #   docker run -d --name backvault \
@@ -17,18 +22,19 @@
 #   - /data 存放 config.json、rclone.conf、日志、缓存（升级镜像不丢数据）
 #   - USER_ROOT 是 Web 界面「我的文件」的根目录，指向挂载进来的备份源
 #   - AUTH_PASS 非空时启用 HTTP Basic Auth 登录（裸端口暴露必须设置）
-#   - 引擎二进制当前为 linux/amd64；arm64 需替换 engines 后重新构建
 
 FROM alpine:3.20
+
+ARG TARGETARCH=amd64
 
 RUN sed -i 's#https://dl-cdn.alpinelinux.org#https://mirrors.ustc.edu.cn#g' /etc/apk/repositories \
     && apk add --no-cache ca-certificates tzdata \
     && adduser -D -u 1000 backup
 
 WORKDIR /app
-COPY encbackup/app/server/encbackup-server ./encbackup-server
-COPY encbackup/app/server/engines/ ./engines/
-COPY encbackup/app/server/public/ ./public/
+COPY dist/docker/${TARGETARCH}/encbackup-server ./encbackup-server
+COPY dist/docker/${TARGETARCH}/engines/ ./engines/
+COPY dist/docker/${TARGETARCH}/public/ ./public/
 RUN chmod +x ./encbackup-server ./engines/*
 
 ENV TRIM_PKGVAR=/data \

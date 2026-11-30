@@ -1,0 +1,91 @@
+name: Docker
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  RESTIC_VER: "0.18.0"
+  RCLONE_VER: "v1.75.2"
+
+jobs:
+  publish:
+    name: 多架构镜像 → GHCR
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 前端构建
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      # Dockerfile 按 dist/docker/<arch>/ 取产物：两个架构都要先备齐，buildx 才能一次出多平台镜像
+      - name: 组装两个架构的产物
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*//p' encbackup/manifest | head -n1 | tr -d ' "\r')"
+          echo "版本：$VERSION"
+          for arch in amd64 arm64; do
+            d="dist/docker/$arch"
+            mkdir -p "$d/engines"
+
+            ( cd backend && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+              go build -trimpath -ldflags="-s -w -X main.appVersion=$VERSION" \
+              -o "../$d/encbackup-server" . )
+
+            cp -R frontend/dist "$d/public"
+
+            # 引擎必须与架构匹配，否则容器里 restic 直接 exec format error
+            curl -fsSL "https://github.com/restic/restic/releases/download/v${RESTIC_VER}/restic_${RESTIC_VER}_linux_${arch}.bz2" \
+              | bunzip2 > "$d/engines/restic"
+            curl -fsSL -o /tmp/rclone.zip "https://downloads.rclone.org/${RCLONE_VER}/rclone-${RCLONE_VER}-linux-${arch}.zip"
+            unzip -j -o /tmp/rclone.zip "*/rclone" -d "$d/engines" > /dev/null
+
+            chmod +x "$d/encbackup-server" "$d/engines/restic" "$d/engines/rclone"
+            ls -lh "$d" "$d/engines"
+          done
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

@@ -71,6 +71,14 @@ ls -lh "${APPDIR}/app/server/engines/"
 
 echo "== 5/5 打包 =="
 if [ "${1:-fpk}" = "docker" ]; then
+  # Dockerfile 按 dist/docker/<arch>/ 取产物（多架构靠 buildx 设 TARGETARCH）。
+  # 本地只组装 amd64：arm64 的 restic/rclone 要另外下载，交给 CI 做。
+  ARCH_DIR="dist/docker/amd64"
+  echo "   → 组装 Docker 产物（linux/amd64 → ${ARCH_DIR}）"
+  rm -rf "${ARCH_DIR}" && mkdir -p "${ARCH_DIR}/engines"
+  cp "${APPDIR}/app/server/encbackup-server" "${ARCH_DIR}/"
+  cp "${APPDIR}/app/server/engines/restic" "${APPDIR}/app/server/engines/rclone" "${ARCH_DIR}/engines/"
+  cp -R "${APPDIR}/app/server/public" "${ARCH_DIR}/public"
   echo "   → Docker 镜像"
   docker build -t backvault:latest .
   echo ""

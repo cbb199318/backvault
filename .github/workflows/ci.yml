@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: 构建与测试
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          # 后端零第三方依赖（没有 go.sum），关掉模块缓存避免 setup-go 找不到缓存文件
+          cache: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 前端构建
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: go vet + 单元测试
+        working-directory: backend
+        run: |
+          go vet ./...
+          go test ./...
+
+      # 交叉编译只验证「能不能编出来」，出包仍走本地 build.sh（fnpack 签名证书不进 CI）
+      - name: 交叉编译（amd64 / arm64）
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -o "/tmp/server-$arch" .
+            ls -lh "/tmp/server-$arch"
+          done
