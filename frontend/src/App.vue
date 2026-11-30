@@ -704,15 +704,21 @@ const destSub = computed(() => {
   const r = destRepo.value;
   if (!r) return "";
   if (r.cloud === "local") return "本机 · " + (r.local_path || r.uri || "");
+  if (r.cloud === "smb" || r.cloud === "sftp") {
+    const sub = dirOfRepo(r);
+    return (r.srv_user ? r.srv_user + "@" : "") + (r.srv_host || "") + (sub ? " · " + sub : "");
+  }
   if (r.cloud === "webdav") return (r.dav_user ? r.dav_user + "@" : "") + (r.dav_url || "WebDAV").replace(/^https?:\/\//, "");
   return (r.uri || "").replace(/^rclone:/, "");
 });
 function dirOfRepo(r) {
   if (r.cloud === "local") return "";
   const uri = (r.uri || "").replace(/^rclone:/, "");
-  if (r.cloud === "webdav") {
+  if (r.cloud === "webdav" || r.cloud === "smb" || r.cloud === "sftp") {
     const i = uri.indexOf(":");
-    return i < 0 ? "" : uri.slice(i + 1).replace(/^\/+/, "");
+    const sub = i < 0 ? "" : uri.slice(i + 1);
+    // SFTP 的绝对路径必须留住开头的 /，剪掉就变成「用户家目录下的相对路径」了
+    return r.cloud === "sftp" ? sub : sub.replace(/^\/+/, "");
   }
   const m = /^ol:[^/]+\/(.*)$/.exec(uri);
   return m ? m[1] : "";
@@ -757,10 +763,12 @@ const repoModal = reactive({
   show: false,
   saving: false,
   savingText: "",
-  form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "" },
+  form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "" },
 });
 // 本机 / 外接硬盘目的地体检
 const localTest = reactive({ busy: false, ok: null, msg: "", free: 0, isRepo: false });
+// SMB / SFTP 连接测试
+const srvTest = reactive({ busy: false, ok: null, msg: "" });
 // WebDAV 连接测试
 const davTest = reactive({ busy: false, ok: null, msg: "" });
 // 「服务商」选自动时，实时回显识别结果，让用户能看见并纠正
@@ -822,6 +830,30 @@ async function testLocal() {
   } catch (e) { localTest.ok = false; localTest.msg = e.message; }
   localTest.busy = false;
 }
+// SMB / SFTP：写一个临时远端跑 rclone lsd，真连一次再保存
+async function testSrv() {
+  if (srvTest.busy) return;
+  const f = repoModal.form;
+  srvTest.busy = true;
+  srvTest.msg = "";
+  try {
+    const r = await api("/api/srv-test", {
+      method: "POST",
+      body: JSON.stringify({
+        cloud: f.cloud,
+        srv_host: f.srv_host,
+        srv_port: Number(f.srv_port) || 0,
+        srv_user: f.srv_user,
+        srv_pass: f.srv_pass,
+        srv_key_file: f.srv_key_file,
+        srv_share: f.srv_share,
+      }),
+    });
+    srvTest.ok = !!r.ok;
+    srvTest.msg = r.ok ? "连接成功，列到 " + (r.dirs || 0) + " 个目录" : r.error || "连接失败";
+  } catch (e) { srvTest.ok = false; srvTest.msg = e.message; }
+  srvTest.busy = false;
+}
 function uriToParts(uri) {
   const s = (uri || "").replace(/^rclone:/, "");
   // WebDAV 直连：rclone:wd-xxxxxxxx:<子目录> → {cloud:"webdav", remote, subdir}
@@ -854,20 +886,24 @@ function openRepo(repo) {
   menuOpen.value = "";
   if (repo) {
     const parts = uriToParts(repo.uri);
+    const known = ["webdav", "local", "smb", "sftp"];
     Object.assign(repoModal.form, {
       id: repo.id, name: repo.name, password: "",
-      cloud: repo.cloud === "local" ? "local" : (repo.cloud === "webdav" ? "webdav" : parts ? parts.cloud : "other"),
+      cloud: known.includes(repo.cloud) ? repo.cloud : (parts ? parts.cloud : "other"),
       subdir: parts ? parts.subdir : "",
-      uri: repo.uri,
+      uri: (repo.cloud === "smb" || repo.cloud === "sftp") ? dirOfRepo(repo) : repo.uri,
       remote: repo.remote || "",
       dav_url: repo.dav_url || "", dav_user: repo.dav_user || "", dav_pass: "", dav_vendor: repo.dav_vendor || "other", brand: repo.brand || "auto",
       local_path: repo.local_path || (repo.cloud === "local" ? repo.uri : ""),
+      srv_host: repo.srv_host || "", srv_port: repo.srv_port || 0, srv_user: repo.srv_user || "",
+      srv_pass: "", srv_share: repo.srv_share || "", srv_key_file: repo.srv_key_file || "",
     });
     if (repo.cloud === "local") testLocal();
   } else {
-    Object.assign(repoModal.form, { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "" });
+    Object.assign(repoModal.form, { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "" });
     davTest.ok = null; davTest.msg = "";
     localTest.ok = null; localTest.msg = "";
+    srvTest.ok = null; srvTest.msg = "";
   }
 }
 function onCloudChange() {
@@ -878,7 +914,11 @@ function onCloudChange() {
 const cloudBrowser = reactive({ show: false, path: "", dirs: [], loading: false, cloud: "", remote: "", mode: "repo", creating: false, base: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other" });
 function remoteOf(cloudKey) {
   const r = cfg.repos.find((x) => x.id === cloudKey); // 下拉新 value：仓库 id
-  if (r) return r.cloud === "webdav" ? (r.remote || "") : remoteOf(r.cloud);
+  if (r) {
+    // 云盘走 OpenList 中转（ol:xxx），其余（WebDAV / SMB / SFTP）用自己的远端名
+    if (r.cloud === "tianyi" || r.cloud === "y115") return "ol:" + cloudLabels[r.cloud];
+    return r.remote || "";
+  }
   if (cloudKey === "tianyi" || cloudKey === "y115") return "ol:" + cloudLabels[cloudKey];
   return cloudKey; // webdav：即 wd-xxx 远端名
 }
@@ -992,9 +1032,15 @@ function setRepoType(t) {
   f.password = "";
   davTest.ok = null; davTest.msg = "";
   localTest.ok = null; localTest.msg = ""; localTest.isRepo = false; localTest.free = 0;
+  srvTest.ok = null; srvTest.msg = "";
   if (t !== "local") f.local_path = "";
   if (t !== "webdav") { f.dav_url = ""; f.dav_user = ""; f.dav_pass = ""; }
-  if (t !== "other") f.uri = "";
+  if (t !== "smb" && t !== "sftp") {
+    f.srv_host = ""; f.srv_port = 0; f.srv_user = ""; f.srv_pass = ""; f.srv_share = ""; f.srv_key_file = "";
+  } else {
+    f.srv_port = t === "smb" ? 445 : 22;
+  }
+  if (t !== "other" && t !== "smb" && t !== "sftp") f.uri = "";
 }
 async function saveRepo() {
   if (repoModal.saving) return;
@@ -1005,7 +1051,7 @@ async function saveRepo() {
     f.uri = "";
     f.password = "";
   }
-  if (!f.name && f.cloud !== "local") {
+  if (!f.name && f.cloud !== "local" && f.cloud !== "smb" && f.cloud !== "sftp") {
     showToast("保存失败：连接名称必填", "bad");
     return;
   }
@@ -1013,12 +1059,26 @@ async function saveRepo() {
     showToast("保存失败：请填写目录路径", "bad");
     return;
   }
+  if (f.cloud === "smb" || f.cloud === "sftp") {
+    if (!f.srv_host.trim()) {
+      showToast("保存失败：服务器地址必填", "bad");
+      return;
+    }
+    if (!f.srv_user.trim()) {
+      showToast("保存失败：用户名必填", "bad");
+      return;
+    }
+    if (f.cloud === "sftp" && !f.srv_pass && !f.srv_key_file.trim()) {
+      showToast("保存失败：SFTP 需要密码或私钥文件", "bad");
+      return;
+    }
+  }
   if (f.cloud === "webdav" && (!f.dav_url.trim() || !f.dav_user.trim())) {
     showToast("保存失败：WebDAV 地址与账号必填", "bad");
     return;
   }
   repoModal.saving = true;
-  repoModal.savingText = f.id ? "正在保存…" : (f.cloud === "local" ? "正在检测目录并初始化仓库…" : "正在保存连接…");
+  repoModal.savingText = f.id ? "正在保存…" : (f.cloud === "local" ? "正在检测目录并初始化仓库…" : (f.cloud === "smb" || f.cloud === "sftp" ? "正在连接并初始化仓库…" : "正在保存连接…"));
   try {
     const r = await api("/api/repos", { method: "POST", body: JSON.stringify(f) });
     if (r.error) { showToast("保存失败：" + r.error, "bad"); return; }
@@ -4307,10 +4367,12 @@ const mHead = computed(() => {
         <div class="modal-body">
           <div class="fld">
             <span>类型</span>
-            <div class="seg">
+            <div class="seg grid2">
               <button type="button" :class="{ on: repoModal.form.cloud === 'webdav' }" @click="setRepoType('webdav')">WebDAV</button>
               <button type="button" :class="{ on: repoModal.form.cloud === 'local' }" @click="setRepoType('local')">本机 / 外接硬盘</button>
-              <button type="button" :class="{ on: repoModal.form.cloud === 'other' }" @click="setRepoType('other')">自定义</button>
+              <button type="button" :class="{ on: repoModal.form.cloud === 'smb' }" @click="setRepoType('smb')">SMB 共享</button>
+              <button type="button" :class="{ on: repoModal.form.cloud === 'sftp' }" @click="setRepoType('sftp')">SFTP</button>
+              <button type="button" class="span2" :class="{ on: repoModal.form.cloud === 'other' }" @click="setRepoType('other')">自定义 rclone 地址</button>
             </div>
           </div>
           <label class="fld">
@@ -4338,6 +4400,55 @@ const mHead = computed(() => {
               <input type="password" v-model="repoModal.form.password" autocomplete="new-password" placeholder="目录里已有仓库，必须填写原密码" />
             </label>
             <div class="hint-box">外接硬盘建议单独建一个目录（如 <b>/vol1/1000/backup/restic</b>）。拔下硬盘插到别的机器，<code>restic -r 该目录 snapshots</code> 就能直接打开还原，不依赖本应用。</div>
+          </template>
+          <template v-else-if="repoModal.form.cloud === 'smb' || repoModal.form.cloud === 'sftp'">
+            <div class="fld">
+              <span>服务器地址</span>
+              <div class="inrow">
+                <input v-model="repoModal.form.srv_host" class="mono" @input="srvTest.msg = ''" placeholder="192.168.31.9 或 nas.example.com" />
+                <input v-model.number="repoModal.form.srv_port" class="mono" style="width:90px;" type="number" placeholder="端口" />
+              </div>
+              <div class="fld-hint">默认端口：SMB 445，SFTP 22</div>
+            </div>
+            <label class="fld">
+              <span>用户名</span>
+              <input v-model="repoModal.form.srv_user" @input="srvTest.msg = ''" placeholder="共享账号 / SSH 账号" />
+            </label>
+            <label class="fld">
+              <span>密码{{ repoModal.form.id ? "（留空保持不变）" : "" }}</span>
+              <div class="pwrow">
+                <input :type="repoModal.form.showPass ? 'text' : 'password'" v-model="repoModal.form.srv_pass" @input="srvTest.msg = ''" autocomplete="new-password" :placeholder="repoModal.form.cloud === 'sftp' ? '密码或私钥二选一' : 'SMB 密码'" />
+                <button type="button" class="eye" @click="repoModal.form.showPass = !repoModal.form.showPass">
+                  <Icon v-if="repoModal.form.showPass" name="eye-off" :size="16" />
+                  <Icon v-else name="eye" :size="16" />
+                </button>
+              </div>
+            </label>
+            <label class="fld" v-if="repoModal.form.cloud === 'sftp'">
+              <span>私钥文件（可选）</span>
+              <input v-model="repoModal.form.srv_key_file" class="mono" @input="srvTest.msg = ''" placeholder="/vol1/1000/.ssh/id_ed25519" />
+              <div class="fld-hint">填了私钥就优先用密钥登录（填 NAS 上应用能读到的绝对路径）</div>
+            </label>
+            <label class="fld" v-if="repoModal.form.cloud === 'smb'">
+              <span>共享名（可选）</span>
+              <input v-model="repoModal.form.srv_share" @input="srvTest.msg = ''" placeholder="例如 media（只用于连接测试）" />
+            </label>
+            <label class="fld">
+              <span>远端路径{{ repoModal.form.cloud === "smb" ? "（含共享名）" : "" }}</span>
+              <input v-model="repoModal.form.uri" class="mono" placeholder="留空则只保存连接，建任务时再选目录" />
+              <div class="fld-hint">
+                <template v-if="repoModal.form.cloud === 'smb'">形如 media/backup，第一段是共享名</template>
+                <template v-else>SFTP 绝对路径请带开头的 /，如 /home/user/backup</template>
+              </div>
+            </label>
+            <div class="fld">
+              <span>连接测试</span>
+              <div class="inrow">
+                <button type="button" class="btn ghost" :disabled="srvTest.busy || !repoModal.form.srv_host.trim()" @click="testSrv">{{ srvTest.busy ? "连接中…" : "测试连接" }}</button>
+                <span v-if="srvTest.msg" :class="srvTest.ok ? 'tst-ok' : 'tst-bad'">{{ srvTest.msg }}</span>
+              </div>
+            </div>
+            <div class="hint-box">{{ repoModal.form.cloud === "smb" ? "SMB 走 rclone 的 smb 后端，适合家里已有的 Windows 共享 / NAS 共享。" : "SFTP 走 rclone 的 sftp 后端，适合另一台 Linux / NAS。主机密钥默认不校验（rclone 的行为），同一局域网够用。" }}</div>
           </template>
           <template v-else-if="repoModal.form.cloud === 'webdav'">
             <label class="fld">
@@ -5124,6 +5235,10 @@ html.scroll-locked body {
 .seg button.on { background: var(--cell); color: var(--c-blue); font-weight: 600; box-shadow: 0 1px 3px rgba(16,24,40,.08); }
 .seg.wrap { flex-wrap: wrap; }
 .seg.wrap button { flex: 1 1 40%; }
+/* 目的地类型：2 列网格，奇数项（自定义）占满整行 */
+.seg.grid2 { display: grid; grid-template-columns: 1fr 1fr; }
+.seg.grid2 button { width: 100%; }
+.seg.grid2 button.span2 { grid-column: 1 / -1; }
 /* 冲突策略：2×2 卡片单选 */
 .conf-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
 .conf-card {

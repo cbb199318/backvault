@@ -88,6 +88,12 @@ function subOf(r) {
   if (r.cloud === "local") {
     return "本机 · " + (r.local_path || r.uri || "—");
   }
+  if (r.cloud === "smb" || r.cloud === "sftp") {
+    const rest = (r.uri || "").replace(/^rclone:/, "");
+    const i = rest.indexOf(":");
+    const sub = i < 0 ? "" : rest.slice(i + 1);
+    return (r.srv_user ? r.srv_user + "@" : "") + (r.srv_host || "") + (sub ? " · " + sub : "");
+  }
   if (r.cloud === "webdav") {
     const u = (r.dav_url || "").replace(/^https?:\/\//, "");
     return (r.dav_user ? r.dav_user + "@" : "") + (u || "WebDAV");

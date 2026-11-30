@@ -656,8 +656,10 @@ type Repo struct {
 	SrvUser  string `json:"srv_user,omitempty"`
 	SrvPass  string `json:"srv_pass,omitempty"`  // 输出时掩码
 	SrvShare string `json:"srv_share,omitempty"` // 仅 SMB：共享名（拼在 URI 路径最前面）
-	Inited   bool   `json:"inited,omitempty"`    // restic init 已成功完成
-	Owner    int    `json:"owner,omitempty"`     // 创建者 UID，0 = 旧数据（归管理员），见 owner.go
+	// 仅 SFTP：私钥文件路径（与密码二选一）
+	SrvKeyFile string `json:"srv_key_file,omitempty"`
+	Inited     bool   `json:"inited,omitempty"` // restic init 已成功完成
+	Owner      int    `json:"owner,omitempty"`  // 创建者 UID，0 = 旧数据（归管理员），见 owner.go
 }
 
 type Task struct {
@@ -996,7 +998,11 @@ func findOrCreateRepoLocked(ident identity, cloudKey, subdir, password string) (
 			}
 		}
 		if davSrc == nil {
-			return nil, false, fmt.Errorf("WebDAV 远端不存在: %s", cloudKey)
+			return nil, false, fmt.Errorf("连接不存在：%s（请先在设置里添加 SMB / SFTP / WebDAV / 本地目的地）", cloudKey)
+		}
+		// SFTP 的绝对路径要留住开头的 /，否则会悄悄写到用户家目录下
+		if davSrc.Cloud == "sftp" && sub != "" && strings.HasPrefix(strings.TrimSpace(subdir), "/") && !strings.HasPrefix(sub, "/") {
+			sub = "/" + sub
 		}
 		uri = "rclone:" + cloudKey + ":" + sub
 		displayName = davSrc.Name + "·" + sub
@@ -1022,6 +1028,11 @@ func findOrCreateRepoLocked(ident identity, cloudKey, subdir, password string) (
 	nr := Repo{ID: "repo-" + randomID(), Name: displayName, URI: uri, Password: pw, Cloud: "webdav", Remote: cloudKey, Owner: ownerFor(ident)}
 	if davSrc != nil {
 		nr.DavURL, nr.DavUser, nr.DavPass, nr.DavVendor = davSrc.DavURL, davSrc.DavUser, davSrc.DavPass, davSrc.DavVendor
+		nr.SrvHost, nr.SrvPort, nr.SrvUser, nr.SrvPass, nr.SrvShare = davSrc.SrvHost, davSrc.SrvPort, davSrc.SrvUser, davSrc.SrvPass, davSrc.SrvShare
+		nr.SrvKeyFile = davSrc.SrvKeyFile
+		if davSrc.Cloud == "smb" || davSrc.Cloud == "sftp" {
+			nr.Cloud = davSrc.Cloud // 别把 SMB/SFTP 仓库标成 WebDAV
+		}
 		nr.Name = davSrc.Name + "·" + seg
 	}
 	cfg.Repos = append(cfg.Repos, nr)
@@ -1932,8 +1943,8 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 		} else {
 			nr.Owner = ownerFor(ident)
 		}
-		if restricted(ident) && nr.Cloud != "webdav" && nr.Cloud != "local" && !exists {
-			writeJSON(w, 403, map[string]string{"error": "普通用户只能添加自己的 WebDAV 云盘或本地目录"})
+		if restricted(ident) && nr.Cloud != "webdav" && nr.Cloud != "local" && nr.Cloud != "smb" && nr.Cloud != "sftp" && !exists {
+			writeJSON(w, 403, map[string]string{"error": "普通用户只能添加自己的 WebDAV / SMB / SFTP 连接或本地目录"})
 			return
 		}
 		// 本机 / 外接硬盘：URI 就是绝对路径，不经过 rclone
@@ -2039,6 +2050,49 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 			// 纯连接（sub 为空）标记：不参与 restic init / 密码生成，只作为云盘连接载体
 			if sub == "" {
 				nr.Inited = true // 连接本身无需 init，避免 runTask 误触发
+			}
+		}
+		// SMB / SFTP：连接参数写 rclone.conf，URI 走 rclone:<远端>:<路径>
+		if nr.Cloud == "smb" || nr.Cloud == "sftp" {
+			passObscured := false
+			cfgMu.Lock()
+			if old := findRepo(nr.ID); old != nil {
+				nr = unmaskPassword(nr, old)
+				if strings.TrimSpace(nr.Remote) == "" {
+					nr.Remote = old.Remote
+				}
+				if nr.SrvPass == old.SrvPass && nr.SrvPass != "" {
+					passObscured = true // 原样带回的密文，别再 obscure 一次
+				}
+				if nr.SrvKeyFile == "" {
+					nr.SrvKeyFile = old.SrvKeyFile
+				}
+			}
+			cfgMu.Unlock()
+			sub := srvSubOf(nr.URI, nr.Cloud)
+			remote, kvs, err := srvKVs(&nr, passObscured)
+			if err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+			if err := writeRcloneSection(remote, kvs); err != nil {
+				writeJSON(w, 500, map[string]string{"error": "写入 rclone 配置失败: " + err.Error()})
+				return
+			}
+			nr.Remote = remote
+			nr.URI = "rclone:" + remote + ":" + sub
+			nr.LocalPath = ""
+			nr.DavURL, nr.DavUser, nr.DavPass, nr.DavVendor = "", "", "", ""
+			if nr.Name == "" {
+				label := strings.ToUpper(nr.Cloud)
+				nr.Name = label + "·" + srvNormHost(nr.SrvHost)
+				if sub != "" {
+					nr.Name = label + "·" + sub
+				}
+			}
+			// 纯连接（没有子路径）不 init，仓库在任务创建时才真正建
+			if sub == "" {
+				nr.Inited = true
 			}
 		}
 		if nr.URI == "" {
@@ -4772,6 +4826,7 @@ func registerRoutes(mux *http.ServeMux, base string) {
 	mux.HandleFunc(base+"/api/browse-cloud", browseCloudHandler)
 	mux.HandleFunc(base+"/api/mkdir-cloud", mkdirCloudHandler)
 	mux.HandleFunc(base+"/api/test-dav", testDavHandler)
+	mux.HandleFunc(base+"/api/srv-test", srvTestHandler) // SMB / SFTP 连接测试
 	mux.HandleFunc(base+"/api/repos", reposHandler)
 	mux.HandleFunc(base+"/api/local-check", localCheckHandler) // 本地仓库目的地体检
 	mux.HandleFunc(base+"/api/repos/verify", repoVerifyHandler) // 防 base=="" 时歧义

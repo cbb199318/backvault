@@ -91,6 +91,21 @@ const repos = [
     latest_time: daysAgo(0, 9, 30),
     cached: true,
   },
+  // SFTP 目的地：连接参数在 rclone.conf 里，URI 是 rclone:<远端>:<路径>
+  {
+    id: "r7",
+    name: "NAS · SFTP",
+    cloud: "sftp",
+    uri: "rclone:srv-1a2b3c4d:/home/admin/backup/restic",
+    remote: "srv-1a2b3c4d",
+    srv_host: "192.168.31.119",
+    srv_port: 22,
+    srv_user: "admin",
+    count: 6,
+    task_count: 0,
+    latest_time: daysAgo(1, 4, 0),
+    cached: true,
+  },
 ];
 
 const tasks = [
@@ -430,6 +445,7 @@ const routes = [
   [/^\/api\/export\/config/, () => ({ app: "encbackup", kind: "config", version: "0.4.6", repos: [], tasks: [] })],
   [/^\/api\/import\/config/, () => ({ ok: true, repos: 4, tasks: 4 })],
   [/^\/api\/test-dav/, () => ({ ok: true, msg: "连接成功 · 可写 · 剩余 812 GB" })],
+  [/^\/api\/srv-test/, () => ({ ok: true, dirs: 12 })],
   [/^\/api\/mkdir-cloud/, () => ({ ok: true })],
   [/\/(run|stop|delete|restore|verify|password)$/, () => ({ ok: true, id: "j-new" })],
 ];
