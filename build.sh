@@ -80,7 +80,8 @@ if [ "${1:-fpk}" = "docker" ]; then
   cp "${APPDIR}/app/server/engines/restic" "${APPDIR}/app/server/engines/rclone" "${ARCH_DIR}/engines/"
   cp -R "${APPDIR}/app/server/public" "${ARCH_DIR}/public"
   echo "   → Docker 镜像"
-  docker build -t backvault:latest .
+  # APK_MIRROR 可选：国内网络 apk 慢时用 APK_MIRROR=https://mirrors.ustc.edu.cn ./build.sh docker
+  docker build ${APK_MIRROR:+--build-arg APK_MIRROR="${APK_MIRROR}"} -t backvault:latest .
   echo ""
   echo "镜像构建完成：backvault:latest"
   echo "运行示例："

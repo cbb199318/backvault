@@ -26,10 +26,16 @@
 FROM alpine:3.20
 
 ARG TARGETARCH=amd64
+# 国内构建可以换源救急：docker build --build-arg APK_MIRROR=https://mirrors.ustc.edu.cn
+# 默认走官方 CDN：镜像源偶发索引/签名不同步，会让整个构建莫名其妙地挂在 apk add 上
+ARG APK_MIRROR=""
 
-RUN sed -i 's#https://dl-cdn.alpinelinux.org#https://mirrors.ustc.edu.cn#g' /etc/apk/repositories \
-    && apk add --no-cache ca-certificates tzdata \
-    && adduser -D -u 1000 backup
+RUN set -eux; \
+    if [ -n "$APK_MIRROR" ]; then \
+      sed -i "s#https://dl-cdn.alpinelinux.org#${APK_MIRROR}#g" /etc/apk/repositories; \
+    fi; \
+    apk add --no-cache ca-certificates tzdata; \
+    adduser -D -u 1000 backup
 
 WORKDIR /app
 COPY dist/docker/${TARGETARCH}/encbackup-server ./encbackup-server
