@@ -3,14 +3,15 @@
 [![CI](https://github.com/cbb199318/backvault/actions/workflows/ci.yml/badge.svg)](https://github.com/cbb199318/backvault/actions/workflows/ci.yml)
 [![Docker](https://github.com/cbb199318/backvault/actions/workflows/docker.yml/badge.svg)](https://github.com/cbb199318/backvault/actions/workflows/docker.yml)
 
-基于 [restic](https://restic.net/) 的**飞牛（fnOS）加密备份应用**。向导式创建备份任务，定时加密备份到云盘（天翼云盘 / 115 网盘 / OpenList 挂载的任意 WebDAV），支持可视化浏览快照与精确还原。
+基于 [restic](https://restic.net/) 的**飞牛（fnOS）加密备份应用**。向导式创建备份任务，定时加密备份到**本机或外接硬盘、SMB / SFTP 共享、WebDAV、天翼云盘 / 115 网盘**，支持可视化浏览快照与精确还原。
 
 > 一款为 NAS 打造的自托管、端到端加密的备份与还原工具。数据在本地用 restic 加密后再上传云端，云端只存放密文。
 
 ## 功能特性
 
 - 🔐 **加密备份**：restic 仓库，密码随机生成，数据先加密后上传，云端无明文
-- ☁️ **多云盘支持**：天翼云盘 / 115 网盘 / 任意 WebDAV（OpenList 挂载）作为远端仓库
+- ☁️ **多目的地**：本机 / 外接硬盘（restic 原生 local）、SMB 共享、SFTP、WebDAV、天翼云盘 / 115 网盘，一份任务一个目的地，3-2-1 随便搭
+- 💾 **本地仓库可带走**：仓库就是普通目录，拔下硬盘插到任何机器，`restic -r <目录> snapshots` 就能直接打开还原，不依赖本应用
 - 🗂 **多存储空间**：自动识别 /vol1 ~ /vol9 上的家目录；某个卷不可访问时，设置页会写明原因，而不是让目录凭空消失
 - 🗓 **定时调度**：内置调度器，按「每 N 天 / 每周 / 每日」周期自动备份
 - 📊 **进度可视化**：备份任务卡片内嵌进度条（开始时间、已处理数据量），无需依赖 restic 原生日志
@@ -19,6 +20,27 @@
 - ♻️ **精确还原**：五步向导（选任务 → 选快照 → 选文件 → 选目的地 → 冲突策略），文件树逐层下钻、目录整选
 - 🖥️ **双端适配**：桌面左侧导航 + 任务卡片；手机顶部 Tab + 底部抽屉
 - 📦 **双形态部署**：fnOS fpk 应用包 + Docker 镜像
+
+## 备份目的地
+
+向导第二步选目的地，五类任选：
+
+| 类型 | 走什么 | 典型场景 |
+|---|---|---|
+| 本机 / 外接硬盘 | restic `local` 后端，仓库就是一个目录 | 3-2-1 里的「本地第二份」；移动硬盘冷备 |
+| SMB 共享 | rclone `smb` | 家里已有的 Windows 共享、NAS 共享、路由器挂的 U 盘 |
+| SFTP | rclone `sftp` | 另一台 Linux / NAS，走 SSH 免密或密码 |
+| WebDAV | rclone `webdav` | 群晖 / 极空间 / Nextcloud / 坚果云 等直连 |
+| 天翼云盘 / 115 | rclone `webdav`（经 OpenList 中转） | 云端异地一份，防本地全灭 |
+
+保存前都会先验一次：本机目录真的写一个探针文件（不是只看权限位），SMB / SFTP 会临时写一个远端跑 `rclone lsd` 真连一次，测完即删。
+
+**本地仓库的几条注意**
+
+- restic 会在目录里放 `locks/`。同一块盘不要同时给两台机器当仓库：本机文件系统的锁可靠，网络共享上的锁不可靠
+- 备份进程被强杀后可能留下过期锁（表现为「仓库已被锁定」），在任意机器上 `restic -r <目录> unlock` 即可，不影响快照
+- 外接盘推荐 ext4 / btrfs / APFS 这类带权限位的本地文件系统；exFAT 能写，但还原出来的属主信息会丢
+- 云存储挂载点（FUSE）只出现在目录选择器里，标着「云存储 · 只读」：可以当备份来源，不允许当仓库目标——restic 直接写 FUSE 会卡死
 
 ## 界面预览
 
