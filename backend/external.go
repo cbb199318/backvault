@@ -171,7 +171,7 @@ func writeErrHint(p string, err error) string {
 	case errors.Is(err, syscall.ENOSPC):
 		return "目录不可写：磁盘已满"
 	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
-		return "目录不可写：当前账号没有写权限（EACCES）。"
+		return repoPermHint()
 	}
 	return "目录不可写：" + err.Error()
 }

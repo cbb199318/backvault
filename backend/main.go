@@ -1449,8 +1449,10 @@ func runTask(t *Task) error {
 	}
 	res := runRestic(repo, args, lf, runStop, true)
 	if res.Err != nil {
-		// 锁冲突时自动 unlock 重试一次
-		if strings.Contains(res.ErrOutput, "already locked") || strings.Contains(res.ErrOutput, "unable to create lock") {
+		// 锁冲突时自动 unlock 重试一次。
+		// ⚠️ 仓库目录不可写也会报 unable to create lock，那种情况 unlock 必然同样失败，
+		// 重试一轮纯属白等，还会把真实原因（权限）盖成「仓库被占用」。
+		if isLockConflict(res.ErrOutput) {
 			_ = runRestic(repo, []string{"unlock"}, lf, nil, false)
 			res = runRestic(repo, args, lf, runStop, true)
 		}
@@ -1526,6 +1528,10 @@ func permissionDeniedPath(line string) (string, bool) {
 	s = strings.TrimSpace(s)
 	// 只认绝对路径，避免把 "Fatal: ... permission denied" 这类整句当成文件名
 	if !strings.HasPrefix(s, "/") {
+		return "", false
+	}
+	// 仓库自己的 locks/index 写不进去，不属于「源文件读不了」
+	if isResticInternalPath(s) {
 		return "", false
 	}
 	return s, true
@@ -2911,8 +2917,18 @@ func friendlyErr(msg string) string {
 		return "云盘拒绝写入（405），多见于 115 经 OpenList 代理：重启 OpenList 或改用「115 Open」驱动后重试"
 	case strings.Contains(msg, "wrong password") || strings.Contains(msg, "no key found"):
 		return "仓库密码错误，无法连接云端"
-	case strings.Contains(msg, "already locked") || strings.Contains(msg, "unable to create lock"):
-		return "仓库被锁定，请稍后重试"
+	case strings.Contains(msg, "already locked"):
+		return "仓库正被另一个任务占用，请稍后重试"
+	case strings.Contains(msg, "unable to create lock"):
+		// 建不了锁有两种原因，必须分开：仓库被别的任务占着，或者仓库目录根本写不进去。
+		// 后者在外接硬盘上很常见（目录属主是别的机器的账号），提示「稍后重试」等于让用户永远等。
+		switch {
+		case strings.Contains(msg, "permission denied"):
+			return repoPermHint()
+		case strings.Contains(msg, "read-only file system"):
+			return repoReadOnlyHint()
+		}
+		return "仓库正被另一个任务占用，请稍后重试"
 	case strings.Contains(msg, "connection") || strings.Contains(msg, "timeout"):
 		return "连接云端超时，请检查网络"
 	case strings.Contains(msg, "permission denied"):
