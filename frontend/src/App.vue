@@ -349,10 +349,10 @@ function openSheet(t) {
 // 新建/编辑任务向导
 // ---------------------------------------------------------------------------
 const wiz = reactive({
-  show: false, editing: null, copy: false, saving: false, openRule: false, openPlan: false, openKeep: false, openIncr: false, openAdv: false,
+  show: false, editing: null, copy: false, saving: false, openRule: false, openPlan: false, openKeep: false, openIncr: false, openAdv: false, openPack: false,
   form: {
     id: "", name: "", paths: [], excludes: "", repo_id: "",
-    sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, ignore_ctime: false, enabled: true,
+    sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, ignore_ctime: false, pack_size: 0, enabled: true,
     daily_days: 1, weekly_days: [1], monthly_days: [1],
     password: "", showPass: false,
   },
@@ -361,7 +361,7 @@ function openWizard(task) {
   wiz.editing = !!task;
   wiz.copy = false;
   wiz.show = true;
-  wiz.openRule = false; wiz.openPlan = false; wiz.openKeep = false; wiz.openIncr = false; wiz.openAdv = false;
+  wiz.openRule = false; wiz.openPlan = false; wiz.openKeep = false; wiz.openIncr = false; wiz.openAdv = false; wiz.openPack = false;
   menuOpen.value = "";
   sheet.show = false;
   if (task) {
@@ -375,6 +375,7 @@ function openWizard(task) {
       sched_mode: task.sched_mode || "manual", daily_time: task.daily_time || "03:00",
       interval_hrs: task.interval_hrs || 24, keep_last: task.keep_last || 0,
       ignore_ctime: !!task.ignore_ctime,
+      pack_size: task.pack_size || 0,
       daily_days: task.daily_days || 1,
       weekly_days: (task.weekly_days || []).length ? [...task.weekly_days] : [1],
       monthly_days: (task.monthly_days || []).length ? [...task.monthly_days] : [1],
@@ -385,7 +386,7 @@ function openWizard(task) {
     Object.assign(wiz.form, {
       id: "", name: "", paths: [], excludes: SYS_TMP_DEFAULT.join("\n"), repo_id: "",
       dest_cloud: "", dest_subdir: "",
-      sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, ignore_ctime: false, enabled: true,
+      sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, ignore_ctime: false, pack_size: 0, enabled: true,
       daily_days: 1, weekly_days: [1], monthly_days: [1],
       password: "", showPass: false,
     });
@@ -644,6 +645,7 @@ async function wizSave(runAfter) {
     excludes: wiz.form.excludes.split("\n").map((s) => s.trim()).filter(Boolean),
     interval_hrs: Number(wiz.form.interval_hrs) || 24,
     keep_last: Number(wiz.form.keep_last) || 0,
+    pack_size: Number(wiz.form.pack_size) || 0,
     daily_days: Number(wiz.form.daily_days) || 1,
     weekly_days: [...wiz.form.weekly_days],
     monthly_days: [...wiz.form.monthly_days],
@@ -4444,7 +4446,7 @@ const mHead = computed(() => {
               </div>
 
               <!-- 增量优化 -->
-              <div class="opt-row last" :class="{ open: wiz.openIncr }" @click="wiz.openIncr = !wiz.openIncr">
+              <div class="opt-row" :class="{ open: wiz.openIncr }" @click="wiz.openIncr = !wiz.openIncr">
                 <span>增量优化</span>
                 <em>{{ wiz.form.ignore_ctime ? "按内容判断（快）" : "标准判断" }}</em>
                 <i class="arr" :class="{ up: wiz.openIncr }"></i>
@@ -4455,6 +4457,22 @@ const mHead = computed(() => {
                   <span>内容未变则跳过（忽略 ctime）</span>
                 </label>
                 <div class="hint-box">批量改权限或加 ACL 会让所有文件的 <b>ctime</b> 变化，备份就会把每个文件重新读一遍（内容没变，但本地要全量扫）。勾选后改为只看大小 + 修改时间，这种场景下几分钟跑完。仅建议在刚改过权限后临时打开。</div>
+              </div>
+
+              <!-- 数据块大小 -->
+              <div class="opt-row last" :class="{ open: wiz.openPack }" @click="wiz.openPack = !wiz.openPack">
+                <span>数据块大小</span>
+                <em>{{ wiz.form.pack_size ? wiz.form.pack_size + " MiB" : "自动（16 MiB）" }}</em>
+                <i class="arr" :class="{ up: wiz.openPack }"></i>
+              </div>
+              <div class="opt-body" v-if="wiz.openPack">
+                <div class="keep-chips">
+                  <button :class="{ on: !wiz.form.pack_size }" @click="wiz.form.pack_size = 0">自动</button>
+                  <button :class="{ on: wiz.form.pack_size === 32 }" @click="wiz.form.pack_size = 32">32 MiB</button>
+                  <button :class="{ on: wiz.form.pack_size === 64 }" @click="wiz.form.pack_size = 64">64 MiB</button>
+                  <button :class="{ on: wiz.form.pack_size === 128 }" @click="wiz.form.pack_size = 128">128 MiB</button>
+                </div>
+                <div class="hint-box">加密后的数据按块打包上传，<b>一块就是一次写入请求</b>。文件多、或目的地是网盘（115、天翼、OpenList）时，调到 <b>32–64 MiB</b> 能明显减少请求数，也更不容易撞上写入限流。只影响之后新增的块，仓库里已有的块不会重打包。</div>
               </div>
 
             </div>

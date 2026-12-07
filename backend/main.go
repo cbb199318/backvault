@@ -676,11 +676,12 @@ type Task struct {
 	SchedMode    string   `json:"sched_mode"`            // manual | daily | weekly | monthly | interval
 	DailyTime    string   `json:"daily_time"`            // 执行时间 "03:00"（daily/weekly/monthly 共用）
 	IntervalHrs  int      `json:"interval_hrs"`
-	DailyDays    int      `json:"daily_days"`   // daily: 每 N 天（0/1 = 每天）
-	WeeklyDays   []int    `json:"weekly_days"`  // weekly: 0=周日 … 6=周六
-	MonthlyDays  []int    `json:"monthly_days"` // monthly: 1-31，-1=末天
-	KeepLast     int      `json:"keep_last"`    // restic forget --keep-last, 0=不清理
-	IgnoreCtime  bool     `json:"ignore_ctime"` // 内容未变则跳过：判定文件是否变化时不看 ctime（批量 chmod/setfacl 后避免全量重读）
+	DailyDays    int      `json:"daily_days"`          // daily: 每 N 天（0/1 = 每天）
+	WeeklyDays   []int    `json:"weekly_days"`         // weekly: 0=周日 … 6=周六
+	MonthlyDays  []int    `json:"monthly_days"`        // monthly: 1-31，-1=末天
+	KeepLast     int      `json:"keep_last"`           // restic forget --keep-last, 0=不清理
+	IgnoreCtime  bool     `json:"ignore_ctime"`        // 内容未变则跳过：判定文件是否变化时不看 ctime（批量 chmod/setfacl 后避免全量重读）
+	PackSize     int      `json:"pack_size,omitempty"` // 数据块大小（MiB），0 = restic 默认 16；云盘上调大可减少请求数
 	Enabled      bool     `json:"enabled"`
 	CreatedAt    string   `json:"created_at"`
 	LastRunAt    string   `json:"last_run_at"`
@@ -1341,7 +1342,27 @@ func buildBackupArgs(t *Task) []string {
 	if t.IgnoreCtime {
 		args = append(args, "--ignore-ctime")
 	}
+	// 数据块（pack）大小：restic 默认 16 MiB。云盘上一个 pack 就是一次写入请求，
+	// 大文件多的时候 16 MiB 会被切成很多请求，容易撞上 115 这类写入限流；
+	// 调大能显著减少请求数。⚠️ 只影响之后新建的 pack，仓库里已有的旧 pack 不会重打包。
+	if n := normalizePackSize(t.PackSize); n > 0 {
+		args = append(args, "--pack-size", strconv.Itoa(n))
+	}
 	return args
+}
+
+// normalizePackSize：restic 的 --pack-size 单位 MiB，接受 4~128，0 表示用默认（16）
+func normalizePackSize(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if n < 4 {
+		return 4
+	}
+	if n > 128 {
+		return 128
+	}
+	return n
 }
 
 func runTask(t *Task) error {
@@ -2436,6 +2457,7 @@ func tasksHandler(w http.ResponseWriter, r *http.Request) {
 		if nt.SchedMode == "" {
 			nt.SchedMode = "manual"
 		}
+		nt.PackSize = normalizePackSize(nt.PackSize)
 		cfgMu.Lock()
 		if nt.ID != "" {
 			if old := findTask(nt.ID); old != nil {
