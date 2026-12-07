@@ -2858,6 +2858,18 @@ onUnmounted(() => {
 const setRepoId = ref(""); // 非空时显示仓库详情
 const setRepo = computed(() => cfg.repos.find((r) => r.id === setRepoId.value) || null);
 const qrDlg = reactive({ show: false });
+// 赞赏码：图片放 src/assets/donate/，文件名里带 wechat / alipay 就会被识别。
+// 用 glob 而不是写死 import —— 没有放图时构建不报错，弹窗里显示「待补充」。
+const donateImgs = import.meta.glob("./assets/donate/*.{png,jpg,jpeg,webp}", { eager: true, query: "?url", import: "default" });
+const donateOrder = { wechat: 0, alipay: 1, other: 2 };
+const donateList = Object.entries(donateImgs)
+  .map(([p, url]) => {
+    const n = p.toLowerCase();
+    const kind = /wechat|weixin|[^a-z]wx/.test(n) ? "wechat" : /alipay|[^a-z]ali/.test(n) ? "alipay" : "other";
+    return { url, kind, label: kind === "wechat" ? "微信" : kind === "alipay" ? "支付宝" : "扫码" };
+  })
+  .sort((a, b) => donateOrder[a.kind] - donateOrder[b.kind]);
+const donate = reactive({ show: false });
 // 项目主页（GitHub）。应用运行在飞牛桌面 iframe 里，window.open 可能被拦截，
 // 兜底为复制地址，让用户自己粘到浏览器。
 const HOME_URL = "https://github.com/cbb199318/backvault";
@@ -4489,6 +4501,11 @@ const mHead = computed(() => {
                     <span class="set-v">QQ 群</span>
                     <Icon name="chevron-right" :size="16" class="set-chev" />
                   </button>
+                  <button class="set-row noic" @click="donate.show = true">
+                    <span class="set-g"><b>赞赏支持</b></span>
+                    <span class="set-v">请作者喝杯咖啡</span>
+                    <Icon name="chevron-right" :size="16" class="set-chev" />
+                  </button>
                 </div>
               </div>
             </div>
@@ -4734,6 +4751,24 @@ const mHead = computed(() => {
                 <img :src="qqGroupQr" alt="QQ 群二维码" />
                 <p>QQ 扫码加入，反馈问题、交流使用经验</p>
                 <p class="set-qr-alt">也可以在 GitHub 提 Issue：cbb199318/backvault</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- 赞赏支持 -->
+          <div class="mask top2" v-if="donate.show" @click.self="donate.show = false">
+            <div class="modal set-qr donate-qr">
+              <div class="modal-head"><h3>赞赏支持</h3><button class="x" aria-label="关闭" @click="donate.show = false"><Icon name="x" :size="14" /></button></div>
+              <div class="modal-body">
+                <p class="donate-tip">这个应用是自己业余时间写的，不收费、没有广告，也没有任何功能需要解锁。如果它帮你保住了数据、省下了折腾的时间，可以扫下面的码请我喝杯咖啡——完全自愿，不打赏一样能一直用。</p>
+                <div class="donate-grid" v-if="donateList.length">
+                  <div class="donate-item" v-for="d in donateList" :key="d.url">
+                    <img :src="d.url" :alt="d.label + '收款码'" />
+                    <span>{{ d.label }}</span>
+                  </div>
+                </div>
+                <p class="set-qr-alt" v-else>收款码还没放进来</p>
+                <p class="set-qr-alt">谢谢每一个愿意提 Issue、帮忙测试的人</p>
               </div>
             </div>
           </div>
@@ -8136,6 +8171,18 @@ button.set-row:active { background: var(--fill); }
 .set-qr img { width: 100%; max-width: 280px; border-radius: 16px; display: block; margin: 0 auto 12px; }
 .set-qr p { margin: 0; font-size: 13px; color: var(--t3); }
 .set-qr .set-qr-alt { margin-top: 8px; font-size: 12.5px; color: var(--t4); }
+/* 赞赏弹窗：两栏收款码，说明文字左对齐更好读 */
+.donate-qr { width: 440px; }
+.donate-qr .modal-body { text-align: left; }
+.donate-qr .donate-tip { margin: 0 0 18px; font-size: 13px; line-height: 1.75; color: var(--t3); }
+.donate-qr .donate-grid { display: flex; gap: 20px; justify-content: center; flex-wrap: wrap; }
+.donate-qr .donate-item { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.donate-qr .donate-item img { width: 172px; height: 172px; object-fit: contain; border-radius: 14px; background: #fff; margin: 0; }
+.donate-qr .donate-item span { font-size: 13px; font-weight: 500; color: var(--t2); }
+@media (max-width: 520px) {
+  .donate-qr { width: 100%; }
+  .donate-qr .donate-item img { width: 140px; height: 140px; }
+}
 @media (max-width: 900px) {
   .set-cols { grid-template-columns: 1fr; }
   .set-cols > div + div > .set-hdr:first-child { padding-top: 18px; }
