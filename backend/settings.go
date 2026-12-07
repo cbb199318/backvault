@@ -26,6 +26,10 @@ type Settings struct {
 	NotifyEnabled bool            `json:"notify_enabled"`
 	NotifyEvents  NotifyEvents    `json:"notify_events"`
 	NotifyChans   []NotifyChannel `json:"notify_chans,omitempty"`
+
+	// 快照挂载位置，见 mount.go。空 = 应用数据目录下的 mounts/
+	// 想用 NAS 文件管理器直接翻历史版本，就填一个已授权的共享目录
+	MountRoot string `json:"mount_root,omitempty"`
 }
 
 func normSettings(s Settings) Settings {
@@ -37,6 +41,12 @@ func normSettings(s Settings) Settings {
 	}
 	if _, _, ok := schedHM(s.LimitTo); !ok {
 		s.LimitTo = "23:00"
+	}
+	if s.MountRoot != "" {
+		s.MountRoot = strings.TrimSpace(s.MountRoot)
+		if !filepath.IsAbs(s.MountRoot) {
+			s.MountRoot = ""
+		}
 	}
 	// 从没配过渠道的老配置：默认只在失败时通知——成功通知太吵，失败通知才有意义
 	if len(s.NotifyChans) == 0 && !s.NotifyEvents.Success && !s.NotifyEvents.Partial && !s.NotifyEvents.Fail {
@@ -199,6 +209,7 @@ func settingsHandler(w http.ResponseWriter, r *http.Request) {
 		cur.LimitDayOnly = in.LimitDayOnly
 		cur.LimitFrom = in.LimitFrom
 		cur.LimitTo = in.LimitTo
+		cur.MountRoot = in.MountRoot
 		cur.NotifyEnabled = in.NotifyEnabled
 		cur.NotifyEvents = in.NotifyEvents
 		// 字段缺失（老前端 / 别的调用方）时保持原渠道不动，别把配置清空

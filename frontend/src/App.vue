@@ -2878,6 +2878,7 @@ const settings = reactive({
   notify_enabled: false,
   notify_events: { success: false, partial: false, fail: true },
   notify_chans: [],
+  mount_root: "",
 });
 const LIMIT_OPTS = [0, 512, 1024, 2048, 5120, 10240, 20480, 51200];
 function fmtLimit(kb) {
@@ -2907,6 +2908,7 @@ async function saveSettings(opts = {}) {
         notify_enabled: settings.notify_enabled,
         notify_events: settings.notify_events,
         notify_chans: settings.notify_chans,
+        mount_root: settings.mount_root,
       }),
     });
     Object.assign(settings, r);
@@ -3064,8 +3066,52 @@ function checkInfo(id) {
   if (r.ok) return { dot: "ok", title: "结构完好", sub: `${r.finished_at} · 耗时 ${r.duration_sec} 秒 · ${r.trigger === "weekly" ? "自动" : "手动"}`, errs: [] };
   return { dot: "bad", title: "发现问题", sub: r.summary || r.finished_at, errs: r.errors || [] };
 }
+// ---------------- 快照挂载（浏览历史版本） ----------------
+// 挂上之后历史版本就是一个普通目录，文件管理器 / 命令行都能翻；只读。
+const mounts = reactive({ list: [], fuse_ok: true, fuse_hint: "", root: "", loaded: false });
+const mountBusy = reactive({});
+async function loadMounts() {
+  try {
+    const r = await api("/api/mounts");
+    mounts.list = r.mounts || [];
+    mounts.fuse_ok = !!r.fuse_ok;
+    mounts.fuse_hint = r.fuse_hint || "";
+    mounts.root = r.root || "";
+    mounts.loaded = true;
+  } catch {
+    /* 拿不到挂载状态不影响其他功能 */
+  }
+}
+const mountOf = (id) => mounts.list.find((m) => m.repo_id === id) || null;
+async function mountRepo(repo) {
+  if (!repo || mountBusy[repo.id]) return;
+  mountBusy[repo.id] = true;
+  try {
+    const r = await api(`/api/repos/${repo.id}/mount`, { method: "POST" });
+    showToast("已挂载：" + ((r.mount && r.mount.path) || ""));
+    await loadMounts();
+  } catch (e) {
+    showToast(e.message, "bad");
+  }
+  mountBusy[repo.id] = false;
+}
+async function unmountRepo(repo) {
+  if (!repo || mountBusy[repo.id]) return;
+  mountBusy[repo.id] = true;
+  try {
+    await api(`/api/repos/${repo.id}/unmount`, { method: "POST" });
+    showToast("已卸载");
+    await loadMounts();
+  } catch (e) {
+    showToast(e.message, "bad");
+  }
+  mountBusy[repo.id] = false;
+}
 watch(setRepoId, (id) => {
-  if (id) loadCheck(id);
+  if (id) {
+    loadCheck(id);
+    loadMounts();
+  }
 });
 // 下载：fetch 成 blob 再触发保存，飞牛的 iframe 里 window.open 可能被拦
 async function downloadFile(path, name) {
@@ -4340,7 +4386,16 @@ const mHead = computed(() => {
                       <button :class="{ on: theme === 'auto' }" @click="theme = 'auto'">自动</button>
                     </div>
                   </div>
+                  <div class="set-row">
+                    <span class="set-tile t-gray"><Icon name="folder" :size="17" /></span>
+                    <span class="set-g"><b>快照挂载位置</b><small>留空用应用数据目录</small></span>
+                  </div>
+                  <div class="set-row noic">
+                    <input class="mono set-mount-root" v-model="settings.mount_root" placeholder="例如 /vol1/1000/历史版本"
+                      @change="saveSettings({ toast: '挂载位置已保存，下次挂载生效' })" />
+                  </div>
                 </div>
+                <div class="set-foot">想让 NAS 文件管理器或 SMB 直接翻历史版本，就填一个已授权的共享目录；留空则挂在应用数据目录下（只有应用自己看得到）。</div>
 
                 <div class="set-hdr">关于</div>
                 <div class="set-group">
@@ -4415,6 +4470,30 @@ const mHead = computed(() => {
               </div>
               <div class="set-foot" v-else>
                 restic 会核对索引与实际数据包是否对得上、每棵树引用的数据是否都在。它不读全部数据（云盘上代价太大），但足以发现「备份已经悄悄坏了」。每 7 天凌晨自动跑一次。
+              </div>
+
+              <div class="set-hdr">浏览历史版本</div>
+              <div class="set-group">
+                <div class="set-row noic" v-if="mountOf(setRepo.id)">
+                  <span class="set-g">
+                    <b>已挂载</b>
+                    <small class="mono set-ellip">{{ mountOf(setRepo.id).path }}</small>
+                  </span>
+                  <span class="set-dot ok"></span>
+                </div>
+                <button class="set-row noic" v-if="mountOf(setRepo.id)" :disabled="mountBusy[setRepo.id]" @click="unmountRepo(setRepo)">
+                  <span class="set-g set-link">{{ mountBusy[setRepo.id] ? "正在卸载…" : "卸载" }}</span>
+                </button>
+                <button class="set-row noic" v-else :disabled="mountBusy[setRepo.id]" @click="mountRepo(setRepo)">
+                  <span class="set-g set-link">{{ mountBusy[setRepo.id] ? "正在挂载…" : "挂载快照" }}</span>
+                </button>
+              </div>
+              <div class="set-foot" v-if="!mounts.fuse_ok">{{ mounts.fuse_hint }}</div>
+              <div class="set-foot" v-else-if="mountOf(setRepo.id)">
+                打开上面的目录就能像翻文件夹一样找历史文件（按快照时间分文件夹，只读）。应用停止或卸载前会自动卸载，不会留下空挂载点。
+              </div>
+              <div class="set-foot" v-else>
+                挂载后历史版本就是一个普通目录，可以用 NAS 文件管理器、SMB 或命令行直接翻，找单个文件比整份还原快得多。目录位置在「设置 → 快照挂载位置」里改。
               </div>
 
               <div class="set-hdr">加密密码</div>
@@ -7844,6 +7923,7 @@ button.set-row:active { background: var(--fill); }
 .nt-kind.on { border-color: var(--c-blue); background: var(--c-blue-50); }
 .nt-kind.on b { color: var(--c-blue); }
 .nt-seg { width: 100%; }
+.set-mount-root { flex: 1; border: none; background: var(--fill); border-radius: 9px; padding: 9px 12px; font-size: 13px; color: var(--t1); outline: none; }
 
 .set-tile { width: 30px; height: 30px; border-radius: 8px; flex: none; display: grid; place-items: center; color: #fff; }
 .page .set-tile svg { color: #fff; }

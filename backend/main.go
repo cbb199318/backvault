@@ -4971,6 +4971,7 @@ func registerRoutes(mux *http.ServeMux, base string) {
 	mux.HandleFunc(base+"/api/local-check", localCheckHandler)           // 本地仓库目的地体检
 	mux.HandleFunc(base+"/api/external-volumes", externalVolumesHandler) // 外接存储列表（/vol00）
 	mux.HandleFunc(base+"/api/repos/verify", repoVerifyHandler)          // 防 base=="" 时歧义
+	mux.HandleFunc(base+"/api/mounts", mountsHandler)                    // 当前挂载的快照目录
 	mux.HandleFunc(base+"/api/repos/summary", repoSummaryHandler)
 	mux.HandleFunc(base+"/api/repos/", func(w http.ResponseWriter, r *http.Request) {
 		if id := pathID(r.URL.Path, "/api/repos/"); id != "" && id != "summary" && id != "verify" && !guardRepo(w, r, id) {
@@ -4988,6 +4989,11 @@ func registerRoutes(mux *http.ServeMux, base string) {
 		// 完整性体检：GET 查最近一次结果，POST 开始
 		if strings.HasSuffix(r.URL.Path, "/check") {
 			repoCheckHandler(w, r)
+			return
+		}
+		// 快照挂载 / 卸载
+		if strings.HasSuffix(r.URL.Path, "/mount") || strings.HasSuffix(r.URL.Path, "/unmount") {
+			repoMountHandler(w, r)
 			return
 		}
 		// 查看仓库密码（前端下拉 👁 / 复制用）
@@ -5204,6 +5210,10 @@ func main() {
 	go scheduler()
 	// 每 7 天自动体检一次仓库（凌晨跑，见 check.go）
 	go checkScheduler()
+	// 快照挂载：启动清残留 → 运行期巡检 → 退出时卸载（见 mount.go）
+	cleanupMounts()
+	go mountWatchdog()
+	go handleShutdown()
 	// 启动自检：统计备份用户读不了的文件（缓存 12 小时，后台跑不阻塞启动）
 	loadAccessCheck()
 	startAccessCheck(false)
