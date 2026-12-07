@@ -170,8 +170,8 @@ func doRepoCheck(rp Repo, trigger string) CheckResult {
 	args := readArgs(&rp, "check")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath("restic"), args...)
-	cmd.Env = append(os.Environ(), resticEnv(&rp)...)
+	cmd := exec.CommandContext(ctx, binPath("restic"), easyArgs(&rp, args)...)
+	cmd.Env = resticCmdEnv(&rp)
 	// restic 把 "error: ..." 写到 stderr，只抓 stdout 会漏掉全部问题描述。
 	// ⚠️ 两个流必须用各自的 buffer：os/exec 是两条协程并行写目标，
 	// 共用同一个 bytes.Buffer 会丢字（曾经因此把「仓库损坏」判成「详情见日志」）。

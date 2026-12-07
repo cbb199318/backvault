@@ -221,9 +221,9 @@ func startMount(repoID string) (*mountState, error) {
 		defer lf.Close()
 	}
 
-	args := readArgs(&cp, "mount", point)
+	args := easyArgs(&cp, readArgs(&cp, "mount", point))
 	cmd := exec.Command(binPath("restic"), args...)
-	cmd.Env = append(os.Environ(), resticEnv(&cp)...)
+	cmd.Env = resticCmdEnv(&cp)
 	if lf != nil {
 		cmd.Stdout = lf
 		cmd.Stderr = lf

@@ -257,7 +257,11 @@ func urlEscape(s string) string {
 	return b.String()
 }
 
-// exportRecoveryHandler：导出恢复信息（纯文本）。NAS 损坏时凭这份文件在任意电脑上用 restic 取回数据。
+// exportRecoveryHandler：导出灾备恢复包（zip）。
+//
+// 这里原来是一份纯文本，只有「仓库地址 + 密码 + 三行命令」。论坛里问「飞牛崩了怎么找回」
+// 的人拿到那种文件还得自己拼命令、自己找 restic 下载地址，等于只答了一半。
+// 现在给的是能直接跑的包：中文说明 + restore.sh + restore.cmd（见 recovery.go）。
 func exportRecoveryHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
@@ -266,71 +270,19 @@ func exportRecoveryHandler(w http.ResponseWriter, r *http.Request) {
 	if !adminOnly(w, r) {
 		return
 	}
+	data, err := buildAllRecoveryKit()
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": "生成恢复包失败：" + err.Error()})
+		return
+	}
 	now := time.Now()
 	cfgMu.Lock()
-	repos := append([]Repo(nil), cfg.Repos...)
-	tasks := append([]Task(nil), cfg.Tasks...)
-	names, secs := usedRcloneSectionsLocked()
 	cfg.Settings.RecoverySaved = now.Format(time.RFC3339)
 	_ = saveConfig()
 	cfgMu.Unlock()
 
-	var b strings.Builder
-	b.WriteString("量子密备 · 恢复信息\n")
-	b.WriteString("导出时间：" + now.Format("2006-01-02 15:04") + "    应用版本：" + appVersion + "\n\n")
-	b.WriteString("！！这份文件包含所有云端仓库的加密密码和云盘连接凭据。\n")
-	b.WriteString("！！请打印或存放在 NAS 以外的安全位置（如密码管理器、加密 U 盘），不要上传到网盘。\n\n")
-	b.WriteString("=====================================================================\n")
-	b.WriteString("一、仓库与密码\n")
-	b.WriteString("=====================================================================\n\n")
-	for i, rp := range repos {
-		cloud := cloudNames[rp.Cloud]
-		if cloud == "" {
-			cloud = rp.Cloud
-		}
-		fmt.Fprintf(&b, "%d. %s（%s）\n", i+1, rp.Name, cloud)
-		fmt.Fprintf(&b, "   RESTIC_REPOSITORY = %s\n", rp.URI)
-		fmt.Fprintf(&b, "   RESTIC_PASSWORD   = %s\n", rp.Password)
-		if rp.DavURL != "" {
-			fmt.Fprintf(&b, "   WebDAV 地址       = %s\n", rp.DavURL)
-			fmt.Fprintf(&b, "   WebDAV 账号       = %s\n", rp.DavUser)
-		}
-		var used []string
-		for _, t := range tasks {
-			if t.RepoID == rp.ID {
-				used = append(used, t.Name+"（"+strings.Join(t.Paths, "、")+"）")
-			}
-		}
-		if len(used) > 0 {
-			fmt.Fprintf(&b, "   备份任务          = %s\n", strings.Join(used, "；"))
-		}
-		b.WriteString("\n")
-	}
-	if len(repos) == 0 {
-		b.WriteString("（还没有云端仓库）\n\n")
-	}
-	if len(names) > 0 {
-		b.WriteString("=====================================================================\n")
-		b.WriteString("二、rclone 配置（保存为 rclone.conf）\n")
-		b.WriteString("=====================================================================\n\n")
-		b.WriteString(rcloneConfText(names, secs))
-	}
-	b.WriteString("=====================================================================\n")
-	b.WriteString("三、在别的电脑上取回数据\n")
-	b.WriteString("=====================================================================\n\n")
-	b.WriteString("1. 安装 restic 和 rclone：https://restic.net  https://rclone.org\n")
-	b.WriteString("2. 把第二部分保存为 rclone.conf（没有第二部分的仓库可跳过）\n")
-	b.WriteString("3. 在终端执行（把下面两个值换成第一部分里对应仓库的值）：\n\n")
-	b.WriteString("   export RCLONE_CONFIG=./rclone.conf\n")
-	b.WriteString("   export RESTIC_REPOSITORY='仓库地址'\n")
-	b.WriteString("   export RESTIC_PASSWORD='加密密码'\n")
-	b.WriteString("   restic snapshots                         # 列出所有快照\n")
-	b.WriteString("   restic restore latest --target ./恢复     # 取回最新一次备份\n\n")
-	b.WriteString("如果 rclone 远端指向 NAS 上的 OpenList（地址是内网 IP），需要先在新环境里把对应网盘\n")
-	b.WriteString("重新挂载到 OpenList，或直接用 rclone 配置该网盘，再把仓库地址里的远端名换成新的。\n")
-
-	attachment(w, "量子密备-恢复信息-"+now.Format("20060102")+".txt", "text/plain; charset=utf-8")
-	_, _ = w.Write([]byte(b.String()))
+	attachment(w, "量子密备-灾备恢复包-"+now.Format("20060102")+".zip", "application/zip")
+	_, _ = w.Write(data)
 }
 
 // configBundle：配置备份文件格式。
@@ -395,8 +347,13 @@ func importConfigHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, rp := range bd.Repos {
-		if rp.ID == "" || rp.URI == "" || rp.Password == "" || rp.Password == "******" {
-			writeJSON(w, 400, map[string]string{"error": "配置文件里的仓库「" + rp.Name + "」缺少地址或密码"})
+		if rp.ID == "" || rp.URI == "" {
+			writeJSON(w, 400, map[string]string{"error": "配置文件里的仓库「" + rp.Name + "」缺少地址"})
+			return
+		}
+		// 易用模式的仓库本来就没有密码，别把它当成「密码丢失」拒绝导入
+		if !rp.NoPassword && (rp.Password == "" || rp.Password == "******") {
+			writeJSON(w, 400, map[string]string{"error": "配置文件里的仓库「" + rp.Name + "」缺少密码"})
 			return
 		}
 	}

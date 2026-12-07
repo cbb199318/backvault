@@ -636,7 +636,10 @@ type Repo struct {
 	Name     string `json:"name"`
 	URI      string `json:"uri"`
 	Password string `json:"password"` // 输出时掩码
-	Cloud    string `json:"cloud"`    // tianyi / y115 / webdav / other
+	// 易用模式：仓库不设密码（restic --insecure-no-password），Password 为空。
+	// 数据仍然加密，只是钥匙不带口令；每条 restic 命令都要补标志，见 easy.go
+	NoPassword bool   `json:"no_password,omitempty"`
+	Cloud      string `json:"cloud"` // tianyi / y115 / webdav / other
 	// WebDAV 直连仓库：凭据写入 rclone.conf（pass 为 rclone obscure 后的密文）
 	Remote    string `json:"remote,omitempty"`     // rclone 远端名（wd-xxxxxxxx）
 	DavURL    string `json:"dav_url,omitempty"`    // 服务器地址
@@ -671,6 +674,7 @@ type Task struct {
 	Excludes     []string `json:"excludes"`
 	RepoID       string   `json:"repo_id"`
 	Password     string   `json:"password,omitempty"`    // 加密密码（新建任务时生成/填写；实际存到对应 repo，此处仅用于创建时透传与回显掩码）
+	NoPassword   bool     `json:"no_password,omitempty"` // 易用模式：新建仓库不设密码（见 easy.go）
 	DestCloud    string   `json:"dest_cloud,omitempty"`  // 目的地两步式：tianyi / y115
 	DestSubdir   string   `json:"dest_subdir,omitempty"` // 云端目标目录
 	SchedMode    string   `json:"sched_mode"`            // manual | daily | weekly | monthly | interval
@@ -971,7 +975,7 @@ func writeRcloneSection(name string, kvs [][2]string) error {
 // cloudKey 支持两种：tianyi/y115（ol 中转），或 WebDAV 仓库的远端名 wd-xxxxxxxx。
 // password 为空时自动随机生成（旧逻辑）；非空则用传入的密码（新建任务的密码在任务侧生成）。
 // 调用方需持有 cfgMu。返回（仓库，是否新建，错误）。
-func findOrCreateRepoLocked(ident identity, cloudKey, subdir, password string) (*Repo, bool, error) {
+func findOrCreateRepoLocked(ident identity, cloudKey, subdir, password string, noPassword bool) (*Repo, bool, error) {
 	// 本机 / 外接硬盘：目的地直接就是一个仓库，不再按子目录切分
 	if rp := findRepo(cloudKey); rp != nil && rp.Cloud == "local" {
 		if !canAccess(ident, rp.Owner) {
@@ -1019,7 +1023,10 @@ func findOrCreateRepoLocked(ident identity, cloudKey, subdir, password string) (
 		}
 	}
 	pw := password
-	if pw == "" {
+	if noPassword {
+		// 易用模式：密码留空，由 --insecure-no-password 走通（见 easy.go）
+		pw = ""
+	} else if pw == "" {
 		b := make([]byte, 16)
 		_, _ = rand.Read(b)
 		pw = hex.EncodeToString(b)
@@ -1028,7 +1035,7 @@ func findOrCreateRepoLocked(ident identity, cloudKey, subdir, password string) (
 	if idx := strings.LastIndex(seg, "/"); idx >= 0 {
 		seg = seg[idx+1:]
 	}
-	nr := Repo{ID: "repo-" + randomID(), Name: displayName, URI: uri, Password: pw, Cloud: "webdav", Remote: cloudKey, Owner: ownerFor(ident)}
+	nr := Repo{ID: "repo-" + randomID(), Name: displayName, URI: uri, Password: pw, NoPassword: noPassword, Cloud: "webdav", Remote: cloudKey, Owner: ownerFor(ident)}
 	if davSrc != nil {
 		nr.DavURL, nr.DavUser, nr.DavPass, nr.DavVendor = davSrc.DavURL, davSrc.DavUser, davSrc.DavPass, davSrc.DavVendor
 		nr.SrvHost, nr.SrvPort, nr.SrvUser, nr.SrvPass, nr.SrvShare = davSrc.SrvHost, davSrc.SrvPort, davSrc.SrvUser, davSrc.SrvPass, davSrc.SrvShare
@@ -1131,8 +1138,8 @@ func purgeCloudRepo(repo *Repo) {
 func initRepoTimeout(repo *Repo, logPath string, timeout time.Duration) runResult {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath("restic"), "init")
-	cmd.Env = append(os.Environ(), resticEnv(repo)...)
+	cmd := exec.CommandContext(ctx, binPath("restic"), easyArgs(repo, []string{"init"})...)
+	cmd.Env = resticCmdEnv(repo)
 	var lf *os.File
 	if logPath != "" {
 		if f, err := os.Create(logPath); err == nil {
@@ -1165,14 +1172,39 @@ func initRepoTimeout(repo *Repo, logPath string, timeout time.Duration) runResul
 // ---------------------------------------------------------------------------
 
 func resticEnv(repo *Repo) []string {
-	return []string{
+	env := []string{
 		"RESTIC_REPOSITORY=" + repo.URI,
-		"RESTIC_PASSWORD=" + repo.Password,
 		"RCLONE_CONFIG=" + filepath.Join(varDir(), "rclone.conf"),
 		"XDG_CACHE_HOME=" + filepath.Join(varDir(), "cache"),
 		// restic 的 rclone 后端会从 PATH 里拉起 rclone 子进程
 		"PATH=" + filepath.Dir(binPath("rclone")) + ":" + os.Getenv("PATH"),
 	}
+	if repo.NoPassword {
+		// 易用模式：密码必须为空。restic 明确禁止「--insecure-no-password + 非空密码」，
+		// 环境里若残留一个 RESTIC_PASSWORD（比如从宿主机继承），会直接把每条命令打死。
+		// 显式写一个空值覆盖掉它。
+		env = append(env, "RESTIC_PASSWORD=")
+	} else {
+		env = append(env, "RESTIC_PASSWORD="+repo.Password)
+	}
+	return env
+}
+
+// resticCmdEnv：先剔掉继承来的 RESTIC_* 变量，再接上本仓库的配置。
+//
+// 不能直接 append(os.Environ(), resticEnv(repo)...)：同一个变量出现两次时谁生效
+// 取决于子进程怎么读环境，宿主机上留一个 RESTIC_PASSWORD 就可能把仓库密码顶掉
+// （易用模式更惨：非空密码 + --insecure-no-password 是 restic 的硬错误）。
+func resticCmdEnv(repo *Repo) []string {
+	base := os.Environ()
+	out := make([]string, 0, len(base)+6)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "RESTIC_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, resticEnv(repo)...)
 }
 
 type resticStatus struct {
@@ -1229,8 +1261,8 @@ func (r runResult) partialOK() bool {
 
 // runRestic 执行一条 restic 命令，逐行解析 --json 输出更新进度，日志写入 writer。
 func runRestic(repo *Repo, args []string, logFile *os.File, stop chan struct{}, parseProgress bool) runResult {
-	cmd := exec.Command(binPath("restic"), args...)
-	cmd.Env = append(os.Environ(), resticEnv(repo)...)
+	cmd := exec.Command(binPath("restic"), easyArgs(repo, args)...)
+	cmd.Env = resticCmdEnv(repo)
 	stdout, _ := cmd.StdoutPipe()
 	cmd.Stderr = logFile
 	fmt.Fprintf(logFile, "\n$ restic %s\n", strings.Join(args, " "))
@@ -2023,13 +2055,18 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 				// 目录里已经有 restic 仓库（比如硬盘拔下来又插回来）：
 				// 绝不能拿新生成的随机密码盖上去，否则这个仓库就永远打不开了。
 				localHasRepo = true
-				nr.Inited = true // 跳过 init，改成验证密码能打开
-				if strings.TrimSpace(nr.Password) == "" {
-					writeJSON(w, 400, map[string]string{"error": "这个目录里已经有加密仓库了，请填写原来的仓库密码"})
+				nr.Inited = true // 跳过 init，改成验证能打开
+				if nr.NoPassword {
+					// 易用模式的仓库本来就没有密码，空密码是正常的
+					nr.Password = ""
+				} else if strings.TrimSpace(nr.Password) == "" {
+					writeJSON(w, 400, map[string]string{"error": "这个目录里已经有加密仓库了。请填写原来的仓库密码；如果它本来就是「不设密码」的易用模式仓库，把上面的开关打开再保存"})
 					return
 				}
 				if _, verr := runResticCapture(&nr, []string{"snapshots", "--json", "--no-lock"}, ""); verr != nil {
-					writeJSON(w, 400, map[string]string{"error": "这个目录里已有仓库，但密码打不开：" + strings.TrimSpace(verr.Error())})
+					// 这里只说结论：restic 的 "exit status 12" 对用户没有任何信息量，
+					// 真正的原因只有两种——密码不对，或加密方式选错了。
+					writeJSON(w, 400, map[string]string{"error": "这个目录里已有仓库，但打不开：密码不对，或者加密方式跟这里选的不一样（设了密码 / 不设密码）。检查后再试"})
 					return
 				}
 			}
@@ -2201,17 +2238,27 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if old := findRepo(nr.ID); old != nil {
 			nr = unmaskPassword(nr, old)
-			// init 结果只有服务端知道，前端编辑请求里没有这个字段。
-			// 不保留的话，「已初始化的仓库」会被当成新仓库，下次建任务时再 init 一次直接失败
 			if old.Inited {
+				// init 结果只有服务端知道，前端编辑请求里没有这个字段。
+				// 不保留的话，「已初始化的仓库」会被当成新仓库，下次建任务时再 init 一次直接失败
 				nr.Inited = true
+				// 加密方式只能建库时定：密码 → 易用 restic 不支持，易用 → 密码要走
+				// POST /api/repos/{id}/set-password（key add + 删旧钥匙）。
+				// 直接编辑表单改这个字段会让仓库和配置对不上，所以一律沿用服务端记录。
+				nr.NoPassword = old.NoPassword
+				if old.NoPassword {
+					nr.Password = ""
+				}
 			}
 			*old = nr
 		} else {
 			isNew = true
 			// restic 仓库密码：新建未提供则自动生成（API/Docker 部署友好）；
 			// 纯连接（无目录）不生成密码，密码由后续任务创建时生成
-			if nr.Password == "" && !isConn {
+			if nr.NoPassword {
+				// 易用模式不保存密码（restic 要求密码为空）
+				nr.Password = ""
+			} else if nr.Password == "" && !isConn {
 				b := make([]byte, 16)
 				_, _ = rand.Read(b)
 				nr.Password = hex.EncodeToString(b)
@@ -2308,8 +2355,8 @@ func repoHasNoSnapshots(repo *Repo) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath("restic"), "snapshots", "--json")
-	cmd.Env = append(os.Environ(), resticEnv(repo)...)
+	cmd := exec.CommandContext(ctx, binPath("restic"), easyArgs(repo, []string{"snapshots", "--json"})...)
+	cmd.Env = resticCmdEnv(repo)
 	out, err := cmd.Output()
 	if err != nil {
 		// 读不到仓库（密码错/目录缺失/超时）→ 保守不 purge，避免误删
@@ -2399,7 +2446,7 @@ func tasksHandler(w http.ResponseWriter, r *http.Request) {
 		var newRepo *Repo
 		if nt.DestCloud != "" {
 			cfgMu.Lock()
-			rp, created, ferr := findOrCreateRepoLocked(ident, nt.DestCloud, nt.DestSubdir, nt.Password)
+			rp, created, ferr := findOrCreateRepoLocked(ident, nt.DestCloud, nt.DestSubdir, nt.Password, nt.NoPassword)
 			if ferr != nil {
 				cfgMu.Unlock()
 				writeJSON(w, 400, map[string]string{"error": ferr.Error()})
@@ -3437,8 +3484,8 @@ func runResticCapture(repo *Repo, args []string, logPath string) ([]byte, error)
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath("restic"), args...)
-	cmd.Env = append(os.Environ(), resticEnv(repo)...)
+	cmd := exec.CommandContext(ctx, binPath("restic"), easyArgs(repo, args)...)
+	cmd.Env = resticCmdEnv(repo)
 	cmd.Stdout = &out
 	if logPath != "" {
 		if lf, err := os.Create(logPath); err == nil {
@@ -3717,9 +3764,9 @@ func (sl *snapListing) reindex() {
 func buildListing(repo *Repo, snapID string, job *lsJob) (*snapListing, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	lsArgs := readArgs(repo, "ls", "--json", snapID)
+	lsArgs := easyArgs(repo, readArgs(repo, "ls", "--json", snapID))
 	cmd := exec.CommandContext(ctx, binPath("restic"), lsArgs...)
-	cmd.Env = append(os.Environ(), resticEnv(repo)...)
+	cmd.Env = resticCmdEnv(repo)
 	lp := filepath.Join(logDir(), "ls-"+snapID+".log")
 	if lf, err := os.Create(lp); err == nil {
 		defer lf.Close()
@@ -4534,8 +4581,8 @@ func runRestore(j RestoreJob) {
 		args = append(args, "--no-lock")
 	}
 
-	cmd := exec.Command(binPath("restic"), args...)
-	cmd.Env = append(os.Environ(), resticEnv(&rp)...)
+	cmd := exec.Command(binPath("restic"), easyArgs(&rp, args)...)
+	cmd.Env = resticCmdEnv(&rp)
 	stdout, _ := cmd.StdoutPipe()
 	if lf != nil {
 		cmd.Stderr = lf
@@ -4996,21 +5043,32 @@ func registerRoutes(mux *http.ServeMux, base string) {
 			repoMountHandler(w, r)
 			return
 		}
+		// 易用模式 → 密码模式（见 easy.go）
+		if strings.HasSuffix(r.URL.Path, "/set-password") {
+			repoSetPasswordHandler(w, r)
+			return
+		}
+		// 灾备恢复包：GET 下载 zip，POST 写进仓库目录（见 recovery.go）
+		if strings.HasSuffix(r.URL.Path, "/recovery-kit") {
+			repoRecoveryKitHandler(w, r)
+			return
+		}
 		// 查看仓库密码（前端下拉 👁 / 复制用）
 		if strings.HasSuffix(r.URL.Path, "/password") && r.Method == http.MethodGet {
 			id := strings.TrimSuffix(afterMarker(r.URL.Path, "/api/repos/"), "/password")
 			cfgMu.Lock()
 			rp := findRepo(id)
 			var pw string
+			noPw := false
 			if rp != nil {
-				pw = rp.Password
+				pw, noPw = rp.Password, rp.NoPassword
 			}
 			cfgMu.Unlock()
 			if rp == nil {
 				writeJSON(w, 404, map[string]string{"error": "仓库不存在"})
 				return
 			}
-			writeJSON(w, 200, map[string]string{"password": pw})
+			writeJSON(w, 200, map[string]any{"password": pw, "no_password": noPw})
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/delete") && r.Method == http.MethodPost {

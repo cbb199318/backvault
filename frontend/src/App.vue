@@ -354,7 +354,7 @@ const wiz = reactive({
     id: "", name: "", paths: [], excludes: "", repo_id: "",
     sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, ignore_ctime: false, pack_size: 0, enabled: true,
     daily_days: 1, weekly_days: [1], monthly_days: [1],
-    password: "", showPass: false,
+    password: "", showPass: false, no_password: false,
   },
 });
 // 数据块大小：restic 只接受 4~128 MiB（实测 0.18 传 200 会 Fatal），0 = 用默认 16
@@ -387,7 +387,7 @@ function openWizard(task) {
       weekly_days: (task.weekly_days || []).length ? [...task.weekly_days] : [1],
       monthly_days: (task.monthly_days || []).length ? [...task.monthly_days] : [1],
       enabled: task.enabled !== false,
-      password: "", showPass: false,
+      password: "", showPass: false, no_password: false,
     });
   } else {
     Object.assign(wiz.form, {
@@ -395,7 +395,7 @@ function openWizard(task) {
       dest_cloud: "", dest_subdir: "",
       sched_mode: "manual", daily_time: "03:00", interval_hrs: 24, keep_last: 3, ignore_ctime: false, pack_size: 0, enabled: true,
       daily_days: 1, weekly_days: [1], monthly_days: [1],
-      password: "", showPass: false,
+      password: "", showPass: false, no_password: false,
     });
   }
 }
@@ -422,7 +422,10 @@ async function copyRepoPw() {
   try {
     const res = await api("/api/repos/" + rid + "/password");
     const pw = res && res.password;
-    if (!pw) { showToast("该仓库无密码（纯连接）", "bad"); return; }
+    if (!pw) {
+      showToast(res && res.no_password ? "这个仓库是易用模式，本来就不需要密码" : "该仓库无密码（纯连接）", res && res.no_password ? "ok" : "bad");
+      return;
+    }
     let ok = false;
     try {
       await navigator.clipboard.writeText(pw);
@@ -642,8 +645,9 @@ async function wizSave(runAfter) {
     showToast("请完善任务名称、源目录和目标仓库", "bad");
     return;
   }
-  // 加密密码：仅新建任务时生成/透传；编辑态不可改，置空由后端复用仓库既有密码
-  if (!wiz.editing && !wiz.form.password) genWizPw();
+  // 加密密码：仅新建任务时生成/透传；编辑态不可改，置空由后端复用仓库既有密码。
+  // 易用模式下不生成密码（restic 要求密码为空，带密码 + --insecure-no-password 会直接 Fatal）
+  if (!wiz.editing && !wiz.form.no_password && !wiz.form.password) genWizPw();
   wiz.saving = true;
   const body = {
     ...wiz.form,
@@ -653,6 +657,8 @@ async function wizSave(runAfter) {
     interval_hrs: Number(wiz.form.interval_hrs) || 24,
     keep_last: Number(wiz.form.keep_last) || 0,
     pack_size: packClamp(wiz.form.pack_size),
+    no_password: !!wiz.form.no_password,
+    password: wiz.form.no_password ? "" : wiz.form.password,
     daily_days: Number(wiz.form.daily_days) || 1,
     weekly_days: [...wiz.form.weekly_days],
     monthly_days: [...wiz.form.monthly_days],
@@ -772,7 +778,7 @@ const repoModal = reactive({
   show: false,
   saving: false,
   savingText: "",
-  form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "", conf_text: "" },
+  form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "", conf_text: "", no_password: false },
 });
 // 目的地类型 chip 条：可滑动时两端淡出，打开弹窗时把选中项带进视口
 const chipsBox = ref(null);
@@ -1013,10 +1019,11 @@ function openRepo(repo) {
       local_path: repo.local_path || (repo.cloud === "local" ? repo.uri : ""),
       srv_host: repo.srv_host || "", srv_port: repo.srv_port || 0, srv_user: repo.srv_user || "",
       srv_pass: "", srv_share: repo.srv_share || "", srv_key_file: repo.srv_key_file || "",
+      no_password: !!repo.no_password,
     });
     if (repo.cloud === "local") testLocal();
   } else {
-    Object.assign(repoModal.form, { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "", conf_text: "" });
+    Object.assign(repoModal.form, { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "", conf_text: "", no_password: false });
     davTest.ok = null; davTest.msg = "";
     localTest.ok = null; localTest.msg = "";
     srvTest.ok = null; srvTest.msg = "";
@@ -1206,6 +1213,7 @@ async function saveRepo() {
     showToast("保存失败：请粘贴 rclone 配置段", "bad");
     return;
   }
+  if (f.no_password) f.password = "";
   repoModal.saving = true;
   repoModal.savingText = f.id ? "正在保存…" : (f.cloud === "local" ? "正在检测目录并初始化仓库…" : (f.cloud === "smb" || f.cloud === "sftp" || f.cloud === "other" ? "正在连接并初始化仓库…" : "正在保存连接…"));
   try {
@@ -2866,6 +2874,7 @@ function repoSubText(r) {
   const sm = repoSum(r.id);
   const parts = [n ? n + " 个任务" : "未被任务使用"];
   if (sm && sm.cached) parts.push(sm.count ? sm.count + " 个快照" : "还没有快照");
+  if (r.no_password) parts.push("不设密码");
   return parts.join(" · ");
 }
 function repoTasks(r) {
@@ -3136,7 +3145,7 @@ function stamp() {
 }
 async function exportRecovery() {
   try {
-    await downloadFile("/api/export/recovery", `量子密备-恢复信息-${stamp()}.txt`);
+    await downloadFile("/api/export/recovery", `量子密备-灾备恢复包-${stamp()}.zip`);
     showToast("已导出。请存到 NAS 以外的安全位置");
     loadSettings();
   } catch (e) {
@@ -3228,10 +3237,73 @@ async function copyText(text, okMsg) {
 async function copySetRepoPw(r) {
   try {
     const pw = repoPw.id === r.id ? repoPw.val : await fetchRepoPw(r.id);
-    if (!pw) { showToast("该仓库没有密码", "bad"); return; }
+    if (!pw) { showToast(r.no_password ? "这个仓库是易用模式，本来就不需要密码" : "该仓库没有密码", r.no_password ? "ok" : "bad"); return; }
     copyText(pw, "密码已复制到剪贴板");
   } catch (e) {
     showToast("获取密码失败：" + e.message, "bad");
+  }
+}
+
+// ---------------- 灾备恢复包 ----------------
+// 下载 = 当场存到电脑；放进仓库目录 = 盘拔下来插到别的机器，说明就在仓库旁边
+function kitDirHint(r) {
+  const base = (r && (r.local_path || r.uri)) || "";
+  return base.replace(/\/+$/, "") + "/灾备恢复包";
+}
+async function downloadKit(r) {
+  try {
+    await downloadFile(`/api/repos/${r.id}/recovery-kit`, `量子密备-灾备恢复包-${r.name}-${stamp()}.zip`);
+  } catch (e) {
+    showToast("下载失败：" + e.message, "bad");
+  }
+}
+async function installKit(r) {
+  try {
+    const res = await api(`/api/repos/${r.id}/recovery-kit`, { method: "POST" });
+    showToast("已写入 " + (res.dir || "仓库目录"));
+  } catch (e) {
+    showToast(e.message, "bad");
+  }
+}
+
+// ---------------- 易用模式 → 设置密码 ----------------
+// restic 的做法是往仓库里加一把带口令的新钥匙，再删掉不带口令的旧钥匙。
+// 顺序反了会把自己锁在外面，所以整个动作放在后端一个接口里做（见 easy.go）。
+const setPwDlg = reactive({ show: false, repo: null, pw: "", pw2: "", busy: false, err: "", showPw: false });
+function openSetPw(r) {
+  setPwDlg.show = true;
+  setPwDlg.repo = r;
+  setPwDlg.pw = ""; setPwDlg.pw2 = "";
+  setPwDlg.err = ""; setPwDlg.showPw = false;
+}
+function genSetPw() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*";
+  const b = new Uint8Array(20);
+  crypto.getRandomValues(b);
+  let out = "";
+  for (let i = 0; i < b.length; i++) out += chars[b[i] % chars.length];
+  setPwDlg.pw = out;
+  setPwDlg.pw2 = out;
+  setPwDlg.showPw = true;
+}
+async function submitSetPw() {
+  if (setPwDlg.busy) return;
+  if (setPwDlg.pw.length < 6) { setPwDlg.err = "密码至少 6 位"; return; }
+  if (setPwDlg.pw !== setPwDlg.pw2) { setPwDlg.err = "两次输入的密码不一致"; return; }
+  setPwDlg.busy = true;
+  setPwDlg.err = "";
+  try {
+    await api(`/api/repos/${setPwDlg.repo.id}/set-password`, {
+      method: "POST",
+      body: JSON.stringify({ password: setPwDlg.pw }),
+    });
+    await copyText(setPwDlg.pw, "密码已设置并复制到剪贴板");
+    setPwDlg.show = false;
+    await loadAll();
+  } catch (e) {
+    setPwDlg.err = e.message;
+  } finally {
+    setPwDlg.busy = false;
   }
 }
 
@@ -4256,7 +4328,7 @@ const mHead = computed(() => {
                   <button class="set-row noic" @click="openRepo(null)"><span class="set-g set-link">添加备份目的地…</span></button>
                 </div>
                 <div class="set-foot" v-if="!cfg.repos.length">新建备份任务时也可以顺手添加。</div>
-                <div class="set-foot" v-if="!isAdmin">每位用户只能看到和管理自己添加的备份目的地。导出恢复信息、配置备份和上传限速由管理员设置。</div>
+                <div class="set-foot" v-if="!isAdmin">每位用户只能看到和管理自己添加的备份目的地。导出灾备恢复包、配置备份和上传限速由管理员设置。</div>
 
                 <template v-if="isAdmin">
 <div class="set-hdr">数据安全</div>
@@ -4264,8 +4336,8 @@ const mHead = computed(() => {
                   <button class="set-row" @click="exportRecovery">
                     <span class="set-tile t-red"><Icon name="lock" :size="17" /></span>
                     <span class="set-g">
-                      <b>导出恢复信息</b>
-                      <small>{{ settings.recovery_saved_at ? "上次导出 " + fmtClock(settings.recovery_saved_at) : "还没有导出过，建议现在导出一份" }}</small>
+                      <b>导出灾备恢复包</b>
+                      <small>{{ settings.recovery_saved_at ? "上次导出 " + fmtClock(settings.recovery_saved_at) : "飞牛坏了靠它把文件取回来，建议现在就导一份" }}</small>
                     </span>
                     <Icon name="download" :size="16" class="set-chev" />
                   </button>
@@ -4496,15 +4568,46 @@ const mHead = computed(() => {
                 挂载后历史版本就是一个普通目录，可以用 NAS 文件管理器、SMB 或命令行直接翻，找单个文件比整份还原快得多。目录位置在「设置 → 快照挂载位置」里改。
               </div>
 
-              <div class="set-hdr">加密密码</div>
-              <div class="set-group">
+              <div class="set-hdr">{{ setRepo.no_password ? "加密方式" : "加密密码" }}</div>
+              <div class="set-group" v-if="setRepo.no_password">
+                <div class="set-row noic">
+                  <span class="set-g"><b>易用模式 · 不设密码</b><small>数据仍然加密，只是钥匙不带口令；拿到这块盘或这个仓库的人都能读</small></span>
+                </div>
+                <button class="set-row noic" @click="openSetPw(setRepo)">
+                  <span class="set-g set-link">设置密码</span>
+                  <Icon name="chevron-right" :size="16" class="set-chev" />
+                </button>
+              </div>
+              <div class="set-group" v-else>
                 <div class="set-row noic">
                   <span class="set-g mono set-pw">{{ repoPw.id === setRepo.id ? repoPw.val : "••••••••••••" }}</span>
                   <button class="set-inline" :disabled="repoPw.busy" @click="toggleRepoPw(setRepo)">{{ repoPw.id === setRepo.id ? "隐藏" : "显示" }}</button>
                 </div>
                 <button class="set-row noic" @click="copySetRepoPw(setRepo)"><span class="set-g set-link">复制密码</span></button>
               </div>
-              <div class="set-foot">密码只能在创建时设定。忘记密码将无法解密云端数据，建议用「导出恢复信息」另外保存一份。</div>
+              <div class="set-foot" v-if="setRepo.no_password">设置密码后仓库就受密码保护：会往仓库里加一把带口令的新钥匙，再删掉不带口令的旧钥匙。反过来不行——已经设过密码的仓库不能改回不设密码，restic 不允许。</div>
+              <div class="set-foot" v-else>密码只能在创建时设定。忘记密码将无法解密云端数据，建议用下面的「灾备恢复包」另外保存一份。</div>
+
+              <div class="set-hdr">灾备恢复包</div>
+              <div class="set-group">
+                <button class="set-row" @click="downloadKit(setRepo)">
+                  <span class="set-tile t-blue"><Icon name="download" :size="17" /></span>
+                  <span class="set-g">
+                    <b>下载恢复包</b>
+                    <small>中文说明 + restore.sh / restore.cmd，装上 restic 就能还原</small>
+                  </span>
+                  <Icon name="download" :size="16" class="set-chev" />
+                </button>
+                <button class="set-row" v-if="setRepo.cloud === 'local'" @click="installKit(setRepo)">
+                  <span class="set-tile t-green"><Icon name="folder" :size="17" /></span>
+                  <span class="set-g">
+                    <b>放进仓库目录</b>
+                    <small class="mono">{{ kitDirHint(setRepo) }}</small>
+                  </span>
+                  <Icon name="chevron-right" :size="16" class="set-chev" />
+                </button>
+              </div>
+              <div class="set-foot">包里的说明假设「手里只有这份文件」：写清了 restic 去官网哪下、仓库地址和密码在哪、几条命令怎么敲。不需要飞牛，也不需要本应用——这是「NAS 崩了也能救」的凭据。导出来后请存到 NAS 以外的地方（U 盘、密码管理器、打印一份）。</div>
 
               <div class="set-hdr">使用中的任务</div>
               <div class="set-group">
@@ -4703,14 +4806,24 @@ const mHead = computed(() => {
               </div>
               <div class="fld">
                 <span>③ 加密密码</span>
-                <div class="pwrow" v-if="!wiz.editing && !wiz.copy">
-                  <input :type="wiz.form.showPass ? 'text' : 'password'" v-model="wiz.form.password" autocomplete="new-password" placeholder="自动生成，也可手动填写" />
-                  <button type="button" class="eye" @click="wiz.form.showPass = !wiz.form.showPass">
-                    <Icon v-if="wiz.form.showPass" name="eye-off" :size="16" />
-                    <Icon v-else name="eye" :size="16" />
-                  </button>
-                  <button type="button" class="btn ghost sm" @click="genWizPw">生成</button>
-                </div>
+                <template v-if="!wiz.editing && !wiz.copy">
+                  <label class="ez-switch">
+                    <input type="checkbox" v-model="wiz.form.no_password" />
+                    <span class="ez-track"><i></i></span>
+                    <span class="ez-txt"><b>不设密码（易用模式）</b><small>换台电脑装上 restic 就能直接读，适合放在家里的备份盘</small></span>
+                  </label>
+                  <div class="pwrow" v-if="!wiz.form.no_password">
+                    <input :type="wiz.form.showPass ? 'text' : 'password'" v-model="wiz.form.password" autocomplete="new-password" placeholder="自动生成，也可手动填写" />
+                    <button type="button" class="eye" @click="wiz.form.showPass = !wiz.form.showPass">
+                      <Icon v-if="wiz.form.showPass" name="eye-off" :size="16" />
+                      <Icon v-else name="eye" :size="16" />
+                    </button>
+                    <button type="button" class="btn ghost sm" @click="genWizPw">生成</button>
+                  </div>
+                  <div class="hint-box" v-if="wiz.form.no_password">
+                    数据仍然是<b>加密</b>的，只是解开它的钥匙不带口令——所以<b>谁拿到这块盘或这个仓库，谁就能读</b>。放在家里/身边的备份盘适合；放到公用网盘不建议。以后想加密码可以在仓库详情里设置。
+                  </div>
+                </template>
                 <div class="pwrow" v-else>
                   <input type="password" value="••••••••" disabled readonly />
                   <button type="button" class="btn ghost sm" @click="copyRepoPw">
@@ -4718,7 +4831,7 @@ const mHead = computed(() => {
                     复制
                   </button>
                 </div>
-                <div class="hint-box" v-if="!wiz.editing && !wiz.copy">仓库密码只能设置一次，保存后不可修改，请妥善保管；忘记密码将无法恢复数据。</div>
+                <div class="hint-box" v-if="!wiz.editing && !wiz.copy && !wiz.form.no_password">仓库密码只能设置一次，保存后不可修改，请妥善保管；忘记密码将无法恢复数据。</div>
                 <div class="pw-note" v-else-if="wiz.copy">目的地与原任务相同，沿用该仓库已有的密码；改到新目录时可重新设置。</div>
               </div>
               <div class="flow-line" v-if="destReady && wiz.form.paths.length">
@@ -4956,10 +5069,11 @@ const mHead = computed(() => {
                 <button type="button" class="btn sm" @click="copyText(localTest.cmd, '命令已复制')">复制命令</button>
               </div>
             </div>
-            <label class="fld" v-if="localTest.isRepo">
+            <label class="fld" v-if="localTest.isRepo && !repoModal.form.no_password">
               <span>原仓库密码</span>
               <input type="password" v-model="repoModal.form.password" autocomplete="new-password" placeholder="目录里已有仓库，必须填写原密码" />
             </label>
+            <div class="fld-hint" v-if="localTest.isRepo && repoModal.form.no_password">这个目录里已经有仓库：只有它本身也是「不设密码」的才接得上；设过密码的仓库请把上面的开关关掉再填密码。</div>
             <div class="hint-box">外接硬盘建议单独建一个目录（如 <b>/vol1/1000/backup/restic</b>）。拔下硬盘插到别的机器，<code>restic -r 该目录 snapshots</code> 就能直接打开还原，不依赖本应用。</div>
           </template>
           <template v-else-if="repoModal.form.cloud === 'smb' || repoModal.form.cloud === 'sftp'">
@@ -5083,6 +5197,14 @@ const mHead = computed(() => {
             </div>
             <div class="hint-box">这一项一次性打开了 rclone 支持的存储：OneDrive、Google Drive、Backblaze B2、S3 兼容（R2 / MinIO / 腾讯云 COS）、FTP……只要 rclone 认，这里就能当仓库。测试会临时建一个远端真连一次，测完即删。</div>
           </template>
+          <label class="ez-switch" v-if="!repoModal.form.id">
+            <input type="checkbox" v-model="repoModal.form.no_password" />
+            <span class="ez-track"><i></i></span>
+            <span class="ez-txt"><b>不设密码（易用模式）</b><small>数据仍然加密，但拿着盘的人都能读；换台电脑装上 restic 就能直接打开</small></span>
+          </label>
+          <div class="hint-box" v-if="!repoModal.form.id && repoModal.form.no_password">
+            不用记密码、也不会因为丢密码永远打不开备份。代价是<b>谁拿到这块盘或这个仓库，谁就能读</b>——适合放在家里或身边的备份盘，不建议放在公用网盘。以后可以在仓库详情里补上密码。
+          </div>
         </div>
         <div v-if="repoModal.saving" class="saving-tip">
           <span class="spin"></span><span>{{ repoModal.savingText || "保存中…" }}</span>
@@ -5091,6 +5213,41 @@ const mHead = computed(() => {
           <span class="spacer"></span>
           <button class="btn ghost" @click="repoModal.show = false" :disabled="repoModal.saving">取消</button>
           <button class="btn primary" @click="saveRepo" :disabled="repoModal.saving">{{ repoModal.saving ? "保存中…" : "保存" }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ======================== 易用模式设置密码 ======================== -->
+    <div class="mask" v-if="setPwDlg.show">
+      <div class="modal pw-set">
+        <div class="modal-head">
+          <h3>给「{{ setPwDlg.repo ? setPwDlg.repo.name : "" }}」设置密码</h3>
+          <button class="x" @click="setPwDlg.show = false">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="hint-box">这个仓库现在不设密码（易用模式）。设置之后读它就必须有密码；<b>已有的备份不用重做</b>，只是换了一把带口令的钥匙。</div>
+          <label class="fld">
+            <span>新密码</span>
+            <div class="pwrow">
+              <input :type="setPwDlg.showPw ? 'text' : 'password'" v-model="setPwDlg.pw" autocomplete="new-password" placeholder="至少 6 位" />
+              <button type="button" class="eye" @click="setPwDlg.showPw = !setPwDlg.showPw">
+                <Icon v-if="setPwDlg.showPw" name="eye-off" :size="16" />
+                <Icon v-else name="eye" :size="16" />
+              </button>
+              <button type="button" class="btn ghost sm" @click="genSetPw">生成</button>
+            </div>
+          </label>
+          <label class="fld">
+            <span>再输一次</span>
+            <input :type="setPwDlg.showPw ? 'text' : 'password'" v-model="setPwDlg.pw2" autocomplete="new-password" placeholder="确认上面那个密码" />
+          </label>
+          <div class="tst-bad" v-if="setPwDlg.err">{{ setPwDlg.err }}</div>
+          <div class="hint-box">设完就<b>不能改回不设密码</b>了（restic 不允许）。请把密码存好，或顺手导出一份恢复信息。</div>
+        </div>
+        <div class="modal-foot even">
+          <span class="spacer"></span>
+          <button class="btn ghost" @click="setPwDlg.show = false" :disabled="setPwDlg.busy">取消</button>
+          <button class="btn primary" @click="submitSetPw" :disabled="setPwDlg.busy">{{ setPwDlg.busy ? "设置中…" : "设置密码" }}</button>
         </div>
       </div>
     </div>
@@ -6142,6 +6299,7 @@ html.scroll-locked body {
   max-height: 88vh; display: flex; flex-direction: column;
 }
 .modal.wide { width: 820px; height: 80vh; }
+.modal.pw-set { width: 460px; }
 .modal.tall { height: 88vh; }
 /* 滚动容器必须是 dir-list 自己：modal-body 改成 flex 列、不滚动，
    否则 dir-list 的 max-height:none 会把它撑到超出容器，
@@ -7924,6 +8082,16 @@ button.set-row:active { background: var(--fill); }
 .nt-kind.on b { color: var(--c-blue); }
 .nt-seg { width: 100%; }
 .set-mount-root { flex: 1; border: none; background: var(--fill); border-radius: 9px; padding: 9px 12px; font-size: 13px; color: var(--t1); outline: none; }
+/* 易用模式开关（不设密码）：默认关闭，打开后密码输入框换成说明 */
+.ez-switch { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; padding: 10px 12px; border-radius: 10px; background: var(--fill); margin: 12px 0 0; }
+.ez-switch input { display: none; }
+.ez-track { position: relative; width: 38px; height: 22px; border-radius: 11px; background: var(--sep2); flex: none; margin-top: 1px; transition: background 0.18s; }
+.ez-track i { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22); transition: transform 0.18s; }
+.ez-switch input:checked + .ez-track { background: var(--c-green); }
+.ez-switch input:checked + .ez-track i { transform: translateX(16px); }
+.ez-txt { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ez-txt b { font-size: 13px; font-weight: 600; color: var(--t1); }
+.ez-txt small { font-size: 11.5px; color: var(--t3); line-height: 1.5; }
 
 .set-tile { width: 30px; height: 30px; border-radius: 8px; flex: none; display: grid; place-items: center; color: #fff; }
 .page .set-tile svg { color: #fff; }
