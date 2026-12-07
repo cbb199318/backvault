@@ -1173,7 +1173,9 @@ func initRepoTimeout(repo *Repo, logPath string, timeout time.Duration) runResul
 
 func resticEnv(repo *Repo) []string {
 	env := []string{
-		"RESTIC_REPOSITORY=" + repo.URI,
+		// bridge: 开头的网盘仓库在这里翻译成 unix socket 上的 REST 地址，
+		// 其它形式（本地路径 / rclone:）原样透传
+		"RESTIC_REPOSITORY=" + repoResticURI(repo),
 		"RCLONE_CONFIG=" + filepath.Join(varDir(), "rclone.conf"),
 		"XDG_CACHE_HOME=" + filepath.Join(varDir(), "cache"),
 		// restic 的 rclone 后端会从 PATH 里拉起 rclone 子进程

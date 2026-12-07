@@ -387,6 +387,7 @@ func handleShutdown() {
 	signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 	<-ch
 	cleanupMounts()
+	bridgeMgr.close() // 收回网盘桥的 socket，避免下次启动撞上残留文件
 	os.Exit(0)
 }
 
