@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -16,12 +17,64 @@ import (
 
 // repoPermHint 仓库目录不可写时给用户看的话。
 // 与 permHint 的区别：那条讲「读不到要备份的文件，去授权目录」，解决不了仓库写不进去。
-func repoPermHint() string {
+//
+// dir 为空时给的是带占位符的通用写法（日志里拿不到路径的场合）。
+// 能拿到真实目录就写成可直接粘贴执行的命令——原来一律写 <仓库目录>，
+// 用户复制过去还得自己填路径，等于没帮上。
+func repoPermHint(dir string) string {
 	u := appUser()
+	cmd := chownCmd(dir)
+	if dir == "" {
+		cmd = "sudo chown -R " + u + ":" + u + " <仓库目录>"
+	}
 	return fmt.Sprintf("仓库目录对应用账号不可写：加密仓库必须能在该目录里创建 locks/ 与 index/。"+
 		"这个目录的属主不是 %s（外接硬盘常从别的机器上拔下来，文件主人还是原机器的账号）。"+
-		"在 NAS 终端执行 sudo chown -R %s:%s <仓库目录> 后重试，或在这块盘上新建一个目录再选。",
-		u, u, u)
+		"在 NAS 终端执行 %s 后重试，或在这块盘上新建一个目录再选。",
+		u, cmd)
+}
+
+// chownCmd：把目录改给应用账号的一行命令（界面上「一键复制」的就是它）
+func chownCmd(dir string) string {
+	u := appUser()
+	return "sudo chown -R " + u + ":" + u + " " + shellQuote(dir)
+}
+
+// shellQuote：只含安全字符就不加引号（方便用户肉眼核对路径），否则单引号包起来
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '/', r == '.', r == '_', r == '-', r == '@', r == '+', r == ':':
+		default:
+			safe = false
+		}
+		if !safe {
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// reLockRepoDir：restic 建锁 / 建索引失败时报的路径形如
+// open /vol00/disk/locks/9306…-tmp-2017873935: permission denied
+// 取仓库根目录用（去掉最后的目录名与对象名）。
+// 路径里可能有空格（外接盘卷标带空格很常见），所以不能用 [^\s]+ 去卡；
+// 但必须要求紧跟一个 /，否则 "create lock in backend: open /…" 会从 create 就开始匹配。
+var reLockRepoDir = regexp.MustCompile(`(?:open|create|mkdir) (/.*?)/(?:locks|index|data|snapshots|keys)/[^:]+:`)
+
+// repoDirFromLockErr：从 restic 的失败信息里把仓库目录捞出来，好把提示写成可执行命令
+func repoDirFromLockErr(msg string) string {
+	if m := reLockRepoDir.FindStringSubmatch(msg); len(m) == 2 {
+		return m[1]
+	}
+	return ""
 }
 
 // foreignRepoHint 目录里已经有仓库、但当前账号写不进去时的提示。
@@ -35,8 +88,8 @@ func foreignRepoHint(dir string) string {
 	return fmt.Sprintf("这个目录里已经有一个加密备份库，但当前账号（%s）只有读权限。"+
 		"多半是这块盘从别的 NAS 上拔下来时，把原来的仓库一起带过来了。"+
 		"如果库里没有要保留的备份，删掉这个目录、让应用重新建一个就行；"+
-		"如果里面还有要留的备份，先在 NAS 终端执行 sudo chown -R %s:%s %q 再重试。",
-		u, u, u, dir)
+		"如果里面还有要留的备份，先在 NAS 终端执行 %s 再重试。",
+		u, chownCmd(dir))
 }
 
 // repoReadOnlyHint 仓库所在文件系统只读时的提示

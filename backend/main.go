@@ -2352,7 +2352,7 @@ func repoVerifyHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	lf, _ := os.Create(filepath.Join(varDir(), "verify-"+id+".log"))
 	defer lf.Close()
-	res := runRestic(repo, []string{"snapshots", "--json"}, lf, nil, false)
+	res := runRestic(repo, readArgs(repo, "snapshots", "--json"), lf, nil, false)
 	if res.Err != nil {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": res.Err.Error()})
 		return
@@ -2946,7 +2946,8 @@ func friendlyErr(msg string) string {
 		// 后者在外接硬盘上很常见（目录属主是别的机器的账号），提示「稍后重试」等于让用户永远等。
 		switch {
 		case strings.Contains(msg, "permission denied"):
-			return repoPermHint()
+			// 从 restic 报的 locks/xxx 路径里把仓库目录捞出来，提示里的 chown 才是能直接粘的
+			return repoPermHint(repoDirFromLockErr(msg))
 		case strings.Contains(msg, "read-only file system"):
 			return repoReadOnlyHint()
 		}
@@ -3472,7 +3473,8 @@ func refreshSnapCache(repo *Repo) *snapCacheEntry {
 	defer snapCacheMu.Unlock()
 	_ = os.MkdirAll(filepath.Join(varDir(), "cache"), 0o755)
 	lp := filepath.Join(logDir(), "snapshots-repo-"+repo.ID+".log")
-	out, err := runResticCapture(repo, []string{"snapshots", "--json"}, lp)
+	// 只读盘上 restic 建不了锁，读命令必须带 --no-lock，否则连快照列表都打不开
+	out, err := runResticCapture(repo, readArgs(repo, "snapshots", "--json"), lp)
 	if err != nil {
 		return nil
 	}
@@ -3710,13 +3712,14 @@ func (sl *snapListing) reindex() {
 func buildListing(repo *Repo, snapID string, job *lsJob) (*snapListing, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath("restic"), "ls", "--json", snapID)
+	lsArgs := readArgs(repo, "ls", "--json", snapID)
+	cmd := exec.CommandContext(ctx, binPath("restic"), lsArgs...)
 	cmd.Env = append(os.Environ(), resticEnv(repo)...)
 	lp := filepath.Join(logDir(), "ls-"+snapID+".log")
 	if lf, err := os.Create(lp); err == nil {
 		defer lf.Close()
 		cmd.Stderr = lf
-		fmt.Fprintf(lf, "$ restic ls --json %s\n", snapID)
+		fmt.Fprintf(lf, "$ restic %s\n", strings.Join(lsArgs, " "))
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -4480,8 +4483,14 @@ func runRestore(j RestoreJob) {
 		return
 	}
 
-	// 静默 unlock（快照只读，但防陈旧锁）
-	if ul, err := runResticCapture(&rp, []string{"unlock"}, logPath+".unlock"); err != nil {
+	// 静默 unlock（快照只读，但防陈旧锁）。
+	// 仓库本身只读时跳过：locks/ 根本写不进去，这一步必然失败，只是白起一个 restic 进程。
+	roRepo, roWhy := repoIsReadOnly(&rp)
+	if roRepo {
+		if lf != nil {
+			fmt.Fprintf(lf, "[restore] %s，跳过 unlock，还原命令加 --no-lock\n", roWhy)
+		}
+	} else if ul, err := runResticCapture(&rp, []string{"unlock"}, logPath+".unlock"); err != nil {
 		_ = ul
 	}
 
@@ -4514,6 +4523,10 @@ func runRestore(j RestoreJob) {
 	args := []string{"restore", j.Snapshot, "--json", "--target", target, "--overwrite", overwrite}
 	for _, inc := range j.Includes {
 		args = append(args, "--include", inc)
+	}
+	// 只读盘上不建锁：restore 是读仓库写目标目录，仓库只读不影响还原本身
+	if roRepo {
+		args = append(args, "--no-lock")
 	}
 
 	cmd := exec.Command(binPath("restic"), args...)

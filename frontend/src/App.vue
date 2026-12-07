@@ -800,7 +800,7 @@ function chipIntoView() {
   setTimeout(syncChipsScroll, 320);
 }
 // 本机 / 外接硬盘目的地体检
-const localTest = reactive({ busy: false, ok: null, msg: "", free: 0, isRepo: false });
+const localTest = reactive({ busy: false, ok: null, msg: "", free: 0, isRepo: false, cmd: "" });
 // 外接存储：飞牛把 U 盘 / 移动硬盘挂在 /vol00/<卷标>，与内置存储空间的 /volN/<uid> 不同层，
 // 目录选择器看不到它，所以单独列一排可选，点一下就把路径填进去
 const extVols = reactive({ list: [], loading: false, err: "" });
@@ -878,6 +878,7 @@ async function testLocal() {
   if (!p || localTest.busy) return;
   localTest.busy = true;
   localTest.msg = "";
+  localTest.cmd = "";
   try {
     const r = await api("/api/local-check", { method: "POST", body: JSON.stringify({ path: p }) });
     localTest.isRepo = !!r.is_repo;
@@ -885,6 +886,8 @@ async function testLocal() {
     if (r.err) {
       localTest.ok = false;
       localTest.msg = r.err;
+      // 后端把修法里那条命令单独给出来，界面上一键复制，不用用户从整段话里挑
+      localTest.cmd = r.fix_cmd || "";
     } else {
       localTest.ok = true;
       localTest.msg = r.is_repo
@@ -4537,7 +4540,7 @@ const mHead = computed(() => {
             <label class="fld">
               <span>目录</span>
               <div class="inrow">
-                <input v-model="repoModal.form.local_path" class="mono" @input="localTest.msg = ''" placeholder="/vol1/1000/backup（也可填外接盘挂载的绝对路径）" />
+                <input v-model="repoModal.form.local_path" class="mono" @input="localTest.msg = ''; localTest.cmd = ''" placeholder="/vol1/1000/backup（也可填外接盘挂载的绝对路径）" />
                 <button type="button" class="btn ghost" :disabled="localTest.busy || !repoModal.form.local_path.trim()" @click="testLocal">{{ localTest.busy ? "检测中…" : "检测" }}</button>
               </div>
               <div class="fld-hint">备份直接写进这个目录，不经过云盘，也不经 rclone 中转</div>
@@ -4558,12 +4561,20 @@ const mHead = computed(() => {
             <div class="fld" v-if="selExtVol && (selExtVol.ro || selExtVol.err)">
               <span>{{ selExtVol.err ? "这块盘读不到" : "这块盘是只读的" }}</span>
               <div class="tst-bad">{{ selExtVol.err || selExtVol.hint }}</div>
+              <div class="fixrow" v-if="selExtVol.fix_cmd">
+                <code>{{ selExtVol.fix_cmd }}</code>
+                <button type="button" class="btn sm" @click="copyText(selExtVol.fix_cmd, '命令已复制')">复制命令</button>
+              </div>
             </div>
             <div class="fld" v-if="localTest.msg">
               <span>检测结果</span>
               <div :class="localTest.ok ? 'tst-ok' : 'tst-bad'">
                 {{ localTest.msg }}
                 <template v-if="localTest.ok && localTest.free">（剩余 {{ fmtBytes(localTest.free) }}）</template>
+              </div>
+              <div class="fixrow" v-if="localTest.cmd">
+                <code>{{ localTest.cmd }}</code>
+                <button type="button" class="btn sm" @click="copyText(localTest.cmd, '命令已复制')">复制命令</button>
               </div>
             </div>
             <label class="fld" v-if="localTest.isRepo">
@@ -5876,6 +5887,17 @@ html.scroll-locked body {
 .inrow input { flex: 1; }
 .tst-ok { color: var(--c-green); font-size: 12.5px; }
 .tst-bad { color: var(--c-red); font-size: 12.5px; }
+/* 报错里那条能直接执行的命令：单独一行给按钮，免得用户从一整段话里手抄 */
+.fixrow {
+  display: flex; gap: 8px; align-items: center; margin-top: 6px;
+  background: var(--fill); border-radius: 8px; padding: 7px 9px;
+}
+.fixrow code {
+  flex: 1; min-width: 0; font-size: 11.5px; line-height: 1.5;
+  font-family: ui-monospace, Menlo, monospace; color: var(--t1);
+  word-break: break-all; user-select: all;
+}
+.fixrow button { flex-shrink: 0; }
 .pwrow { display: flex; gap: 6px; align-items: center; }
 .pwrow input { flex: 1; }
 .pwrow .eye {

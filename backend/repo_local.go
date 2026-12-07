@@ -33,6 +33,9 @@ type localCheck struct {
 	FuseMount string `json:"fuse_mount,omitempty"`
 	FuseType  string `json:"fuse_type,omitempty"`
 	Err       string `json:"err,omitempty"`
+	// FixCmd：Err 里那条能直接执行的修法命令（chown / remount / ntfsfix），界面上一键复制。
+	// 为空表示这个问题没法靠一条命令解决（比如别人的旧仓库，首选是删掉重建）。
+	FixCmd string `json:"fix_cmd,omitempty"`
 }
 
 // unescapeMount 处理 /proc/self/mounts 里的八进制转义（空格 \040 等）
@@ -239,6 +242,7 @@ func checkLocalRepo(p string) localCheck {
 				out.Err = foreignRepoHint(clean)
 			} else {
 				out.Err = writeErrHint(clean, err)
+				out.FixCmd = writeFixCmd(clean, err)
 			}
 			return out
 		}
@@ -251,6 +255,7 @@ func checkLocalRepo(p string) localCheck {
 		parent := nearestExistingDir(clean)
 		if err := probeWritable(parent); err != nil {
 			out.Err = "上级目录不可写（" + parent + "）：" + strings.TrimPrefix(writeErrHint(parent, err), "目录不可写：")
+			out.FixCmd = writeFixCmd(parent, err)
 			return out
 		}
 		out.Writable = true

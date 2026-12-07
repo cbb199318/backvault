@@ -42,8 +42,9 @@ type externalVol struct {
 	Device    string `json:"device,omitempty"`
 	RO        bool   `json:"ro"` // 只读挂载：不能当仓库
 	FreeBytes int64  `json:"free_bytes"`
-	Hint      string `json:"hint,omitempty"` // 只读时给可操作的原因与修法
-	Err       string `json:"err,omitempty"`  // 能看见挂载点但读不到（权限），也要说出来
+	Hint      string `json:"hint,omitempty"`    // 只读时给可操作的原因与修法
+	FixCmd    string `json:"fix_cmd,omitempty"` // 修法里那条能直接执行的命令，界面上一键复制
+	Err       string `json:"err,omitempty"`     // 能看见挂载点但读不到（权限），也要说出来
 }
 
 // externalMounts：当前挂着的所有外接盘挂载点
@@ -111,6 +112,7 @@ func listExternalVolumes() []externalVol {
 			v.Err = "挂载点不是目录，无法作为仓库位置"
 		} else if m.RO {
 			v.Hint = readOnlyHint(m)
+			v.FixCmd = readOnlyFixCmd(m)
 		}
 		out = append(out, v)
 	}
@@ -128,6 +130,24 @@ func readOnlyHint(m mountEntry) string {
 	default:
 		return "这块盘以只读方式挂载（" + m.FSType + "）。可先尝试重新挂载为读写：umount 后 mount -o remount,rw " + m.Point + "；仍然不行就检查盘的写保护开关或文件系统错误。"
 	}
+}
+
+// readOnlyFixCmd：只读挂载能给的「一行命令」，没有就返回空。
+// 只给真正能执行的那一条：NTFS 修标记、或者 remount 成读写。
+// HFS / APFS 在 Linux 上根本写不了，唯一出路是重新格式化，那是删数据的操作，
+// 不能做成一个按钮，只能写在提示文字里让用户自己想清楚。
+func readOnlyFixCmd(m mountEntry) string {
+	fs := strings.ToLower(m.FSType)
+	switch {
+	case strings.HasPrefix(fs, "ntfs"):
+		if m.Device != "" {
+			return "sudo ntfsfix -d " + shellQuote(m.Device)
+		}
+		return ""
+	case fs == "hfsplus" || fs == "hfs" || fs == "apfs":
+		return ""
+	}
+	return "sudo mount -o remount,rw " + shellQuote(m.Point)
 }
 
 // isExternalPath：路径是否落在外接盘上
@@ -171,7 +191,22 @@ func writeErrHint(p string, err error) string {
 	case errors.Is(err, syscall.ENOSPC):
 		return "目录不可写：磁盘已满"
 	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
-		return repoPermHint()
+		return repoPermHint(p)
 	}
 	return "目录不可写：" + err.Error()
+}
+
+// writeFixCmd：writeErrHint 那句提示里对应的「一行命令」，给界面做一键复制。
+// 提示文字里已经写了命令，但夹在一整段话里复制不出来，用户得自己挑——这一步能省掉。
+func writeFixCmd(p string, err error) string {
+	if m, ro := isReadOnlyFS(p); ro {
+		return readOnlyFixCmd(m)
+	}
+	switch {
+	case errors.Is(err, syscall.EROFS):
+		return ""
+	case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EPERM):
+		return chownCmd(p)
+	}
+	return ""
 }
