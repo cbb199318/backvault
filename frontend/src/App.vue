@@ -357,6 +357,13 @@ const wiz = reactive({
     password: "", showPass: false,
   },
 });
+// 数据块大小：restic 只接受 4~128 MiB（实测 0.18 传 200 会 Fatal），0 = 用默认 16
+function packClamp(v) {
+  const n = Math.round(Number(v) || 0);
+  if (n <= 0) return 0;
+  return Math.min(128, Math.max(4, n));
+}
+function packBlur() { wiz.form.pack_size = packClamp(wiz.form.pack_size); }
 function openWizard(task) {
   wiz.editing = !!task;
   wiz.copy = false;
@@ -645,7 +652,7 @@ async function wizSave(runAfter) {
     excludes: wiz.form.excludes.split("\n").map((s) => s.trim()).filter(Boolean),
     interval_hrs: Number(wiz.form.interval_hrs) || 24,
     keep_last: Number(wiz.form.keep_last) || 0,
-    pack_size: Number(wiz.form.pack_size) || 0,
+    pack_size: packClamp(wiz.form.pack_size),
     daily_days: Number(wiz.form.daily_days) || 1,
     weekly_days: [...wiz.form.weekly_days],
     monthly_days: [...wiz.form.monthly_days],
@@ -4462,17 +4469,22 @@ const mHead = computed(() => {
               <!-- 数据块大小 -->
               <div class="opt-row last" :class="{ open: wiz.openPack }" @click="wiz.openPack = !wiz.openPack">
                 <span>数据块大小</span>
-                <em>{{ wiz.form.pack_size ? wiz.form.pack_size + " MiB" : "自动（16 MiB）" }}</em>
+                <em>{{ wiz.form.pack_size ? packClamp(wiz.form.pack_size) + " MiB" : "自动（16 MiB）" }}</em>
                 <i class="arr" :class="{ up: wiz.openPack }"></i>
               </div>
               <div class="opt-body" v-if="wiz.openPack">
                 <div class="keep-chips">
                   <button :class="{ on: !wiz.form.pack_size }" @click="wiz.form.pack_size = 0">自动</button>
+                  <button :class="{ on: wiz.form.pack_size === 16 }" @click="wiz.form.pack_size = 16">16 MiB</button>
                   <button :class="{ on: wiz.form.pack_size === 32 }" @click="wiz.form.pack_size = 32">32 MiB</button>
                   <button :class="{ on: wiz.form.pack_size === 64 }" @click="wiz.form.pack_size = 64">64 MiB</button>
                   <button :class="{ on: wiz.form.pack_size === 128 }" @click="wiz.form.pack_size = 128">128 MiB</button>
                 </div>
-                <div class="hint-box">加密后的数据按块打包上传，<b>一块就是一次写入请求</b>。文件多、或目的地是网盘（115、天翼、OpenList）时，调到 <b>32–64 MiB</b> 能明显减少请求数，也更不容易撞上写入限流。只影响之后新增的块，仓库里已有的块不会重打包。</div>
+                <label class="fld slim">
+                  <span>自定义大小（4–128 MiB，留空 = 自动）</span>
+                  <input type="number" v-model="wiz.form.pack_size" min="4" max="128" step="1" placeholder="自动" @blur="packBlur" />
+                </label>
+                <div class="hint-box">加密后的数据按块打包上传，<b>一块就是一次写入请求</b>。文件多、或目的地是网盘（115、天翼、OpenList）时，调大到 <b>32–64 MiB</b> 能明显减少请求数，也更不容易撞上写入限流。<b>4–128 MiB 之间可任意填</b>（restic 的硬上限就是 128，再大直接报错）；只影响之后新增的块，仓库里已有的块不会重打包。</div>
               </div>
 
             </div>
