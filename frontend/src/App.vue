@@ -2875,6 +2875,9 @@ function repoTasks(r) {
 const settings = reactive({
   upload_limit_kb: 0, limit_day_only: false, limit_from: "08:00", limit_to: "23:00",
   config_saved_at: "", recovery_saved_at: "", loaded: false, saving: false,
+  notify_enabled: false,
+  notify_events: { success: false, partial: false, fail: true },
+  notify_chans: [],
 });
 const LIMIT_OPTS = [0, 512, 1024, 2048, 5120, 10240, 20480, 51200];
 function fmtLimit(kb) {
@@ -2891,7 +2894,7 @@ async function loadSettings() {
     showToast(e.message, "bad");
   }
 }
-async function saveSettings() {
+async function saveSettings(opts = {}) {
   settings.saving = true;
   try {
     const r = await api("/api/settings", {
@@ -2901,10 +2904,13 @@ async function saveSettings() {
         limit_day_only: settings.limit_day_only,
         limit_from: settings.limit_from,
         limit_to: settings.limit_to,
+        notify_enabled: settings.notify_enabled,
+        notify_events: settings.notify_events,
+        notify_chans: settings.notify_chans,
       }),
     });
     Object.assign(settings, r);
-    showToast("已保存，从下一次备份开始生效");
+    if (!opts.quiet) showToast(opts.toast || "已保存，从下一次备份开始生效");
   } catch (e) {
     showToast("保存失败：" + e.message, "bad");
     loadSettings();
@@ -2913,6 +2919,98 @@ async function saveSettings() {
   }
 }
 
+// ---------------- 备份结果通知 ----------------
+// 五类渠道共用一个弹窗：邮件要填服务器，机器人只要一个地址，Webhook 也就一个地址。
+const NT_KINDS = [
+  { v: "smtp", t: "邮件", d: "SMTP 服务器，最通用" },
+  { v: "wecom", t: "企业微信", d: "群机器人 Webhook" },
+  { v: "dingtalk", t: "钉钉", d: "群机器人 Webhook" },
+  { v: "feishu", t: "飞书", d: "群机器人 Webhook" },
+  { v: "webhook", t: "Webhook", d: "POST 一段 JSON 给自己的脚本" },
+];
+const ntKindLabel = (k) => (NT_KINDS.find((x) => x.v === k) || {}).t || k;
+function newChan() {
+  return {
+    id: "", name: "", kind: "smtp", enabled: true,
+    url: "", secret: "", host: "", port: 465, user: "", pass: "", from: "", to: "", secure: "ssl",
+  };
+}
+const ntf = reactive({ show: false, form: newChan(), testing: false, testMsg: "", testOk: null });
+function openNotify(c) {
+  ntf.form = c ? JSON.parse(JSON.stringify(c)) : newChan();
+  ntf.testMsg = "";
+  ntf.testOk = null;
+  ntf.show = true;
+}
+// 换渠道类型：把不相干的字段清掉，免得把 SMTP 的端口带到机器人配置里
+function setNtKind(k) {
+  if (ntf.form.kind === k) return;
+  const f = ntf.form;
+  f.kind = k;
+  f.url = "";
+  f.secret = "";
+  f.host = "";
+  f.user = "";
+  f.pass = "";
+  f.from = "";
+  f.to = "";
+  f.port = k === "smtp" ? 465 : 0;
+  f.secure = k === "smtp" ? "ssl" : "";
+  ntf.testMsg = "";
+  ntf.testOk = null;
+}
+async function saveNotify() {
+  const f = ntf.form;
+  if (f.kind === "smtp") {
+    if (!f.host.trim()) return showToast("请填 SMTP 服务器", "bad");
+    if (!f.to.trim()) return showToast("请填收件人", "bad");
+  } else if (!f.url.trim()) {
+    return showToast("请填机器人或 Webhook 地址", "bad");
+  }
+  const list = settings.notify_chans.slice();
+  const i = list.findIndex((x) => f.id && x.id === f.id);
+  const copy = JSON.parse(JSON.stringify(f));
+  if (!copy.name) copy.name = ntKindLabel(copy.kind);
+  if (i >= 0) list[i] = copy;
+  else list.push(copy);
+  settings.notify_chans = list;
+  ntf.show = false;
+  await saveSettings({ toast: "通知渠道已保存" });
+}
+async function delNotify() {
+  const id = ntf.form.id;
+  if (!id) {
+    ntf.show = false;
+    return;
+  }
+  settings.notify_chans = settings.notify_chans.filter((x) => x.id !== id);
+  ntf.show = false;
+  await saveSettings({ toast: "已删除该渠道" });
+}
+// 测试发送：后端同步发一条，失败原因原样显示——配错了当场就能看见
+async function testNotify() {
+  if (ntf.testing) return;
+  ntf.testing = true;
+  ntf.testOk = null;
+  ntf.testMsg = "";
+  try {
+    const r = await api("/api/notify/test", { method: "POST", body: JSON.stringify(ntf.form) });
+    ntf.testOk = !!r.ok;
+    ntf.testMsg = r.ok ? "已发送，检查一下收没收到" : r.error || "发送失败";
+  } catch (e) {
+    ntf.testOk = false;
+    ntf.testMsg = e.message;
+  }
+  ntf.testing = false;
+}
+function ntSummary(c) {
+  if (c.kind === "smtp") return (c.host || "邮件") + " → " + (c.to || "");
+  try {
+    return new URL(c.url).host;
+  } catch {
+    return c.url || "";
+  }
+}
 // 下载：fetch 成 blob 再触发保存，飞牛的 iframe 里 window.open 可能被拦
 async function downloadFile(path, name) {
   const r = await fetch(API.value + path);
@@ -4113,6 +4211,46 @@ const mHead = computed(() => {
                   </div>
                 </div>
                 <div class="set-foot">{{ settings.upload_limit_kb && settings.limit_day_only ? "时段以外全速上传，适合白天限速、夜里全速。" : "备份时家里网速变卡，可以在这里限制上传带宽。" }}从下一次备份开始生效。</div>
+
+                <div class="set-hdr">通知</div>
+                <div class="set-group">
+                  <div class="set-row noic">
+                    <span class="set-tile t-indigo"><Icon name="bell" :size="17" /></span>
+                    <span class="set-g"><b>备份结果通知</b><small>任务跑完推一条消息到手机或邮箱</small></span>
+                    <span class="tg" :class="{ off: !settings.notify_enabled }" role="switch" :aria-checked="settings.notify_enabled"
+                      @click="settings.notify_enabled = !settings.notify_enabled; saveSettings()"></span>
+                  </div>
+                  <template v-if="settings.notify_enabled">
+                    <div class="set-row noic">
+                      <span class="set-g"><b>成功</b><small>每天都发，比较吵</small></span>
+                      <span class="tg" :class="{ off: !settings.notify_events.success }" role="switch" :aria-checked="settings.notify_events.success"
+                        @click="settings.notify_events.success = !settings.notify_events.success; saveSettings({ quiet: true })"></span>
+                    </div>
+                    <div class="set-row noic">
+                      <span class="set-g"><b>部分成功</b><small>快照已生成，但有文件读不了</small></span>
+                      <span class="tg" :class="{ off: !settings.notify_events.partial }" role="switch" :aria-checked="settings.notify_events.partial"
+                        @click="settings.notify_events.partial = !settings.notify_events.partial; saveSettings({ quiet: true })"></span>
+                    </div>
+                    <div class="set-row noic">
+                      <span class="set-g"><b>失败</b><small>建议一直开着</small></span>
+                      <span class="tg" :class="{ off: !settings.notify_events.fail }" role="switch" :aria-checked="settings.notify_events.fail"
+                        @click="settings.notify_events.fail = !settings.notify_events.fail; saveSettings({ quiet: true })"></span>
+                    </div>
+                    <button class="set-row" v-for="c in settings.notify_chans" :key="c.id" @click="openNotify(c)">
+                      <span class="set-tile t-gray"><Icon name="bell" :size="16" /></span>
+                      <span class="set-g">
+                        <b>{{ c.name || ntKindLabel(c.kind) }}</b>
+                        <small>{{ ntKindLabel(c.kind) }} · {{ ntSummary(c) }}{{ c.enabled ? "" : " · 已停用" }}</small>
+                      </span>
+                      <Icon name="chevron-right" :size="16" class="set-chev" />
+                    </button>
+                    <button class="set-row" @click="openNotify(null)">
+                      <span class="set-tile t-gray"><Icon name="plus" :size="16" /></span>
+                      <span class="set-g set-link"><b>添加通知渠道</b></span>
+                    </button>
+                  </template>
+                </div>
+                <div class="set-foot">飞牛的备份都在凌晨跑，失败了没人知道就可能连着一周没备上。支持邮件、企业微信 / 钉钉 / 飞书群机器人和自定义 Webhook。通知发送失败不影响备份本身。</div>
                 </template>
 
                 <!-- 存储空间异常才出现：多盘机器上某个卷不可访问时，这里给出原因和去处（issue #3） -->
@@ -4240,6 +4378,91 @@ const mHead = computed(() => {
               <div class="modal-foot even">
                 <button class="btn ghost" :disabled="importDlg.busy" @click="importDlg.show = false">取消</button>
                 <button class="btn primary" :disabled="importDlg.busy" @click="confirmImport">{{ importDlg.busy ? "恢复中…" : "恢复" }}</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 通知渠道：添加 / 编辑 -->
+          <div class="mask top2" v-if="ntf.show" @click.self="ntf.show = false">
+            <div class="modal nt-modal">
+              <div class="modal-head">
+                <h3>{{ ntf.form.id ? "编辑通知渠道" : "添加通知渠道" }}</h3>
+                <button class="x" aria-label="关闭" @click="ntf.show = false"><Icon name="x" :size="14" /></button>
+              </div>
+              <div class="modal-body single">
+                <div class="fld">
+                  <span>推到哪里</span>
+                  <div class="nt-kinds">
+                    <button v-for="k in NT_KINDS" :key="k.v" type="button" class="nt-kind" :class="{ on: ntf.form.kind === k.v }" @click="setNtKind(k.v)">
+                      <b>{{ k.t }}</b>
+                      <em>{{ k.d }}</em>
+                    </button>
+                  </div>
+                </div>
+                <label class="fld">
+                  <span>名称（可选）</span>
+                  <input v-model="ntf.form.name" :placeholder="ntKindLabel(ntf.form.kind)" />
+                </label>
+
+                <template v-if="ntf.form.kind === 'smtp'">
+                  <div class="fld">
+                    <span>SMTP 服务器</span>
+                    <div class="inrow">
+                      <input v-model="ntf.form.host" class="mono" placeholder="smtp.qq.com" />
+                      <input v-model.number="ntf.form.port" class="mono" type="number" style="width: 92px" placeholder="465" />
+                    </div>
+                  </div>
+                  <div class="fld">
+                    <span>加密方式</span>
+                    <div class="pseg set-seg nt-seg">
+                      <button type="button" :class="{ on: ntf.form.secure === 'ssl' }" @click="ntf.form.secure = 'ssl'">SSL</button>
+                      <button type="button" :class="{ on: ntf.form.secure === 'starttls' }" @click="ntf.form.secure = 'starttls'">STARTTLS</button>
+                      <button type="button" :class="{ on: ntf.form.secure === 'none' }" @click="ntf.form.secure = 'none'">不加密</button>
+                    </div>
+                    <div class="fld-hint">端口 465 一般配 SSL，587 配 STARTTLS；内网自建邮件服务器可能要选不加密。</div>
+                  </div>
+                  <label class="fld">
+                    <span>账号</span>
+                    <input v-model="ntf.form.user" class="mono" placeholder="you@qq.com" autocomplete="username" />
+                  </label>
+                  <label class="fld">
+                    <span>密码 / 授权码</span>
+                    <input v-model="ntf.form.pass" type="password" autocomplete="new-password"
+                      :placeholder="ntf.form.pass === '******' ? '已保存，留空表示不修改' : 'QQ / 163 邮箱要填授权码，不是登录密码'" />
+                  </label>
+                  <label class="fld">
+                    <span>收件人</span>
+                    <input v-model="ntf.form.to" class="mono" placeholder="me@qq.com，多个用逗号分隔" />
+                  </label>
+                </template>
+
+                <template v-else>
+                  <label class="fld">
+                    <span>机器人地址</span>
+                    <input v-model="ntf.form.url" class="mono"
+                      :placeholder="ntf.form.kind === 'webhook' ? 'https://example.com/hook' : '在群设置 → 机器人 里复制 Webhook 地址'" />
+                  </label>
+                  <label class="fld" v-if="ntf.form.kind === 'dingtalk'">
+                    <span>加签密钥（可选）</span>
+                    <input v-model="ntf.form.secret" class="mono" placeholder="机器人安全设置选「加签」时填，选「自定义关键词」就留空" />
+                  </label>
+                  <div class="hint-box" v-if="ntf.form.kind === 'webhook'">
+                    会 POST 一段 JSON：<b>app / event / title / message / task / status / repo / files / bytes / duration_sec / time</b>，其中 event 是 <b>success</b>、<b>partial</b> 或 <b>fail</b>，可以直接接 n8n、Home Assistant 或自己的脚本。
+                  </div>
+                  <div class="hint-box" v-else>
+                    消息按纯文本发，企微 / 钉钉 / 飞书都会在群里显示成一条完整消息。群机器人有频率限制（每分钟 20 条左右），备份任务不多的话碰不到。
+                  </div>
+                </template>
+
+                <div class="fld" v-if="ntf.testMsg">
+                  <div :class="ntf.testOk ? 'tst-ok' : 'tst-bad'">{{ ntf.testMsg }}</div>
+                </div>
+              </div>
+              <div class="modal-foot">
+                <button class="btn ghost" v-if="ntf.form.id" @click="delNotify">删除</button>
+                <span class="spacer"></span>
+                <button class="btn ghost" :disabled="ntf.testing" @click="testNotify">{{ ntf.testing ? "发送中…" : "发送测试" }}</button>
+                <button class="btn primary" :disabled="settings.saving" @click="saveNotify">保存</button>
               </div>
             </div>
           </div>
@@ -7532,6 +7755,19 @@ button.set-row:active { background: var(--fill); }
 .set-ellip { max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
 .set-v.mono { font-size: 12.5px; }
 .set-chev { color: var(--t4); flex: none; }
+/* ---- 通知渠道弹窗 ---- */
+.nt-modal { max-width: 520px; width: 100%; }
+.nt-kinds { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.nt-kind {
+  text-align: left; border: 1px solid var(--sep); background: var(--fill); color: var(--t1);
+  border-radius: 10px; padding: 9px 11px; cursor: pointer; font: inherit;
+}
+.nt-kind b { display: block; font-size: 13px; font-weight: 600; }
+.nt-kind em { display: block; font-style: normal; font-size: 11px; color: var(--t3); margin-top: 2px; line-height: 1.35; }
+.nt-kind.on { border-color: var(--c-blue); background: var(--c-blue-50); }
+.nt-kind.on b { color: var(--c-blue); }
+.nt-seg { width: 100%; }
+
 .set-tile { width: 30px; height: 30px; border-radius: 8px; flex: none; display: grid; place-items: center; color: #fff; }
 .page .set-tile svg { color: #fff; }
 .t-red { background: #ff3b30; } .t-indigo { background: #5856d6; } .t-teal { background: #30b0c7; } .t-gray { background: #8e8e93; }

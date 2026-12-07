@@ -1381,6 +1381,7 @@ func runTask(t *Task) error {
 		}
 		_ = saveConfig()
 		cfgMu.Unlock()
+		go notifyTaskResult(t.ID) // 授权失效多半要用户动手，必须让他知道
 		return fmt.Errorf("%s", hint)
 	}
 
@@ -1449,6 +1450,7 @@ func runTask(t *Task) error {
 			_ = saveConfig()
 			cfgMu.Unlock()
 			fmt.Fprintf(lf, "[error] 仓库初始化失败: %s\n", hint)
+			go notifyTaskResult(t.ID)
 			return fmt.Errorf("仓库初始化失败: %s", hint)
 		}
 	}
@@ -1523,6 +1525,9 @@ func runTask(t *Task) error {
 	}
 	_ = saveConfig()
 	cfgMu.Unlock()
+
+	// 通知异步发：网络慢、SMTP 超时都不能拖住备份收尾，更不能改变备份结果
+	go notifyTaskResult(t.ID)
 
 	stateMu.Lock()
 	runLog = ""

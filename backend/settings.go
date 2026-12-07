@@ -21,6 +21,11 @@ type Settings struct {
 	LimitTo       string `json:"limit_to"`          // "23:00"
 	ConfigSavedAt string `json:"config_saved_at"`   // 上次导出配置的时间（展示用）
 	RecoverySaved string `json:"recovery_saved_at"` // 上次导出恢复信息的时间（展示用）
+
+	// 备份结果通知，见 notify.go
+	NotifyEnabled bool            `json:"notify_enabled"`
+	NotifyEvents  NotifyEvents    `json:"notify_events"`
+	NotifyChans   []NotifyChannel `json:"notify_chans,omitempty"`
 }
 
 func normSettings(s Settings) Settings {
@@ -32,6 +37,10 @@ func normSettings(s Settings) Settings {
 	}
 	if _, _, ok := schedHM(s.LimitTo); !ok {
 		s.LimitTo = "23:00"
+	}
+	// 从没配过渠道的老配置：默认只在失败时通知——成功通知太吵，失败通知才有意义
+	if len(s.NotifyChans) == 0 && !s.NotifyEvents.Success && !s.NotifyEvents.Partial && !s.NotifyEvents.Fail {
+		s.NotifyEvents.Fail = true
 	}
 	return s
 }
@@ -152,6 +161,7 @@ func rcloneConfText(names []string, secs map[string][][2]string) string {
 
 func registerSettingsRoutes(mux *http.ServeMux, base string) {
 	mux.HandleFunc(base+"/api/settings", settingsHandler)
+	mux.HandleFunc(base+"/api/notify/test", notifyTestHandler)
 	mux.HandleFunc(base+"/api/export/recovery", exportRecoveryHandler)
 	mux.HandleFunc(base+"/api/export/config", exportConfigHandler)
 	mux.HandleFunc(base+"/api/import/config", importConfigHandler)
@@ -171,6 +181,8 @@ func settingsHandler(w http.ResponseWriter, r *http.Request) {
 		cfgMu.Lock()
 		s := normSettings(cfg.Settings)
 		cfgMu.Unlock()
+		// SMTP 密码与机器人加签密钥不回显
+		s.NotifyChans = maskNotifyChans(s.NotifyChans)
 		writeJSON(w, 200, s)
 	case http.MethodPost, http.MethodPut:
 		if !adminOnly(w, r) {
@@ -187,6 +199,12 @@ func settingsHandler(w http.ResponseWriter, r *http.Request) {
 		cur.LimitDayOnly = in.LimitDayOnly
 		cur.LimitFrom = in.LimitFrom
 		cur.LimitTo = in.LimitTo
+		cur.NotifyEnabled = in.NotifyEnabled
+		cur.NotifyEvents = in.NotifyEvents
+		// 字段缺失（老前端 / 别的调用方）时保持原渠道不动，别把配置清空
+		if in.NotifyChans != nil {
+			cur.NotifyChans = mergeNotifyChans(in.NotifyChans, cur.NotifyChans)
+		}
 		cfg.Settings = normSettings(cur)
 		err := saveConfig()
 		s := cfg.Settings
@@ -195,6 +213,7 @@ func settingsHandler(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
 			return
 		}
+		s.NotifyChans = maskNotifyChans(s.NotifyChans)
 		writeJSON(w, 200, s)
 	default:
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
