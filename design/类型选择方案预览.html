@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>添加备份目的地 · 类型选择方案预览</title>
+<style>
+:root{
+  color-scheme: light;
+  --bg:#f2f2f7; --cell:#fff; --cell-2:#fff;
+  --fill:rgba(118,118,128,.12); --fill2:rgba(118,118,128,.2); --fill-subtle:rgba(118,118,128,.06);
+  --sep:rgba(60,60,67,.13); --sep2:rgba(60,60,67,.24);
+  --t1:#000; --t2:rgba(60,60,67,.85); --t3:rgba(60,60,67,.6); --t4:rgba(60,60,67,.3);
+  --c-blue:#007aff; --c-blue-50:rgba(0,122,255,.1); --c-blue-100:rgba(0,122,255,.2);
+  --c-green:#248a3d; --c-green-dot:#34c759;
+  --glass:rgba(255,255,255,.62); --glass-edge:rgba(255,255,255,.85);
+  --r-group:22px; --r-ctl:12px;
+}
+:root[data-theme="dark"]{
+  color-scheme: dark;
+  --bg:#000; --cell:#1c1c1e; --cell-2:#2c2c2e;
+  --fill:rgba(118,118,128,.24); --fill2:rgba(118,118,128,.34); --fill-subtle:rgba(118,118,128,.12);
+  --sep:rgba(84,84,88,.55); --sep2:rgba(120,120,128,.5);
+  --t1:#fff; --t2:rgba(235,235,245,.82); --t3:rgba(235,235,245,.6); --t4:rgba(235,235,245,.3);
+  --c-blue:#0a84ff; --c-blue-50:rgba(10,132,255,.18); --c-blue-100:rgba(10,132,255,.3);
+  --c-green:#30d158; --c-green-dot:#30d158;
+  --glass:rgba(44,44,48,.58); --glass-edge:rgba(255,255,255,.14);
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);-webkit-font-smoothing:antialiased;
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:var(--t1)}
+.page{max-width:1180px;margin:0 auto;padding:36px 28px 80px}
+.head{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;margin-bottom:34px}
+h1{font-size:26px;letter-spacing:-.4px;margin:0 0 8px}
+.sub{color:var(--t3);font-size:14px;line-height:1.6;margin:0;max-width:640px}
+.tbtn{border:0;background:var(--fill);color:var(--t2);height:38px;padding:0 16px;border-radius:10px;
+  font-size:13.5px;font-weight:600;cursor:pointer;white-space:nowrap}
+.tbtn:hover{background:var(--fill2)}
+
+.scheme{margin-bottom:52px}
+.sh-head{display:flex;align-items:baseline;gap:12px;margin-bottom:6px;flex-wrap:wrap}
+.tag{display:inline-block;font-size:11.5px;font-weight:700;letter-spacing:.6px;
+  background:var(--fill);color:var(--t2);padding:3px 9px;border-radius:6px}
+.tag.rec{background:var(--c-blue-50);color:var(--c-blue)}
+.sh-title{font-size:17px;font-weight:700;margin:0}
+.sh-note{color:var(--t3);font-size:13.5px;margin:0 0 18px;line-height:1.65}
+
+/* ── 弹窗外壳（还原真实比例）── */
+.modal{width:560px;max-width:100%;background:var(--cell);border-radius:var(--r-group);
+  box-shadow:0 18px 60px rgba(0,0,0,.13),0 1px 3px rgba(0,0,0,.06);overflow:hidden}
+.m-head{display:flex;align-items:center;justify-content:space-between;
+  padding:20px 22px 14px;border-bottom:1px solid var(--sep)}
+.m-head h3{font-size:18px;font-weight:700;margin:0;letter-spacing:-.2px}
+.m-x{width:34px;height:34px;border-radius:50%;border:0;background:var(--fill);color:var(--t3);
+  font-size:15px;cursor:pointer;display:grid;place-items:center}
+.m-body{padding:18px 22px 22px}
+.fld{margin-bottom:16px}
+.fld>span{display:block;font-size:13px;font-weight:600;color:var(--t3);margin-bottom:9px}
+.m-foot{display:flex;gap:10px;padding:14px 22px 20px;border-top:1px solid var(--sep)}
+.m-foot button{flex:1;height:46px;border:0;border-radius:14px;font-size:15.5px;font-weight:600;cursor:pointer}
+.btn-c{background:var(--fill);color:var(--c-blue)}
+.btn-p{background:var(--c-blue);color:#fff;flex:1.6}
+input.demo{width:100%;height:46px;border:0;border-radius:12px;background:var(--fill);
+  padding:0 15px;font-size:15px;color:var(--t1);font-family:inherit}
+input.demo::placeholder{color:var(--t4)}
+.hint{font-size:12.5px;color:var(--t3);margin-top:7px;line-height:1.5}
+
+/* ── A：图标卡片网格 ── */
+.opt-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}
+.opt-card{position:relative;display:flex;align-items:center;gap:11px;padding:12px 12px 12px 11px;
+  border-radius:14px;background:var(--fill-subtle);border:1.5px solid transparent;
+  cursor:pointer;text-align:left;transition:background .16s,border-color .16s}
+.opt-card:hover{background:var(--fill)}
+.opt-card.on{background:var(--c-blue-50);border-color:var(--c-blue)}
+.oi{width:36px;height:36px;border-radius:10px;background:var(--cell);display:grid;place-items:center;
+  flex:0 0 auto;color:var(--t2);box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.opt-card.on .oi{background:var(--c-blue);color:#fff;box-shadow:none}
+.ot{min-width:0}
+.ot b{display:block;font-size:14px;font-weight:600;line-height:1.25;letter-spacing:-.1px}
+.opt-card.on .ot b{color:var(--c-blue)}
+.ot i{display:block;font-style:normal;font-size:11.5px;color:var(--t3);margin-top:2px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chk{position:absolute;top:8px;right:8px;width:17px;height:17px;border-radius:50%;
+  background:var(--c-blue);color:#fff;display:none;place-items:center;font-size:10px;font-weight:800}
+.opt-card.on .chk{display:grid}
+
+/* ── B：列表行 ── */
+.opt-list{background:var(--fill-subtle);border-radius:14px;overflow:hidden}
+.opt-row{display:flex;align-items:center;gap:12px;width:100%;padding:11px 14px;border:0;
+  background:transparent;cursor:pointer;text-align:left;border-bottom:1px solid var(--sep);position:relative}
+.opt-row:last-child{border-bottom:0}
+.opt-row:hover{background:var(--fill)}
+.opt-row.on{background:var(--c-blue-50)}
+.opt-row .oi{width:32px;height:32px;border-radius:9px;box-shadow:none;background:var(--fill)}
+.opt-row.on .oi{background:var(--c-blue);color:#fff}
+.opt-row .ot{flex:1}
+.opt-row .ot b{font-size:14.5px}
+.opt-row.on .ot b{color:var(--c-blue)}
+.rchk{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--sep2);flex:0 0 auto;
+  display:grid;place-items:center;font-size:11px;color:transparent}
+.opt-row.on .rchk{background:var(--c-blue);border-color:var(--c-blue);color:#fff}
+
+/* ── C：横向 chip ── */
+.chips{display:flex;gap:8px;overflow-x:auto;padding:2px 0 4px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{display:inline-flex;align-items:center;gap:7px;height:38px;padding:0 14px;border-radius:19px;
+  border:1px solid var(--sep2);background:transparent;color:var(--t2);font-size:13.5px;font-weight:600;
+  white-space:nowrap;cursor:pointer;flex:0 0 auto}
+.chip:hover{background:var(--fill-subtle)}
+.chip.on{background:var(--c-blue);border-color:var(--c-blue);color:#fff}
+.chip svg{opacity:.85}
+
+/* ── D：紧凑方块 ── */
+.opt-tiles{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tile{height:52px;border-radius:12px;border:1.5px solid var(--sep);background:transparent;
+  color:var(--t2);font-size:14px;font-weight:600;cursor:pointer;transition:.15s;
+  display:flex;align-items:center;justify-content:center;gap:7px}
+.tile:hover{background:var(--fill-subtle)}
+.tile.on{background:var(--c-blue);border-color:var(--c-blue);color:#fff}
+.tile.wide{grid-column:1/-1}
+
+/* 手机窄屏 */
+.narrow-row{display:flex;gap:26px;flex-wrap:wrap;margin-top:14px}
+.phone{width:390px;max-width:100%;background:var(--cell);border-radius:18px;
+  box-shadow:0 12px 40px rgba(0,0,0,.11)}
+.phone .m-head{padding:16px 16px 12px}
+.phone .m-head h3{font-size:16px}
+.phone .m-body{padding:14px 16px 18px}
+.phone .opt-grid{grid-template-columns:1fr 1fr;gap:7px}
+.phone .opt-card{padding:10px 9px;gap:8px}
+.phone .oi{width:30px;height:30px;border-radius:8px}
+.phone .ot b{font-size:12.5px}
+.phone .ot i{font-size:10.5px}
+.cap{font-size:12.5px;color:var(--t3);text-align:center;margin:9px 0 0}
+.split{display:flex;gap:26px;flex-wrap:wrap;align-items:flex-start}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <div class="head">
+    <div>
+      <h1>「添加备份目的地」类型选择 · 4 个方案</h1>
+      <p class="sub">现状是 5 个长短不一的选项塞进 <code>.seg.grid2</code>（原本给 2~4 个短选项的分段控件），只能挤成 2-2-1 参差布局，选中态那块白胶囊还浮在灰底上。下面按真实弹窗宽度（560px）渲染。</p>
+    </div>
+    <button class="tbtn" onclick="toggleTheme()">切换深色</button>
+  </div>
+
+  <!-- A -->
+  <section class="scheme">
+    <div class="sh-head">
+      <span class="tag rec">推荐</span>
+      <h2 class="sh-title">A · 图标卡片网格</h2>
+    </div>
+    <p class="sh-note">每张卡片带图标和一行说明，用户不用猜「自定义 rclone 地址」到底是干嘛的。3 行刚好放下，选中态用蓝边 + 浅蓝底，比白胶囊稳重。</p>
+    <div class="modal">
+      <div class="m-head"><h3>添加备份目的地</h3><button class="m-x">✕</button></div>
+      <div class="m-body">
+        <div class="fld">
+          <span>类型</span>
+          <div class="opt-grid" id="gridA">
+            <button class="opt-card on">
+              <span class="oi"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.66 18C4.09 18 2 15.99 2 13.52s2.09-4.48 4.66-4.48c.39-1.76 1.79-3.2 3.67-3.77 1.88-.57 3.96-.19 5.45 1 1.49 1.19 2.16 3.01 1.77 4.77h.99c1.91 0 3.46 1.56 3.46 3.49S20.45 18 18.54 18H6.66"/></svg></span>
+              <span class="ot"><b>WebDAV</b><i>坚果云、Nextcloud、OpenList</i></span>
+              <span class="chk">✓</span>
+            </button>
+            <button class="opt-card">
+              <span class="oi"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11h18M4 11l2-7h12l2 7M3 11v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M7 16h.01"/></svg></span>
+              <span class="ot"><b>本机 / 外接硬盘</b><i>直接写目录，不经中转</i></span>
+              <span class="chk">✓</span>
+            </button>
+            <button class="opt-card">
+              <span class="oi"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+              <span class="ot"><b>SMB 共享</b><i>Windows 共享、其他 NAS</i></span>
+              <span class="chk">✓</span>
+            </button>
+            <button class="opt-card">
+              <span class="oi"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg></span>
+              <span class="ot"><b>SFTP</b><i>SSH 账号或密钥登录</i></span>
+              <span class="chk">✓</span>
+            </button>
+            <button class="opt-card" style="grid-column:1/-1">
+              <span class="oi"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l5-5-5-5M11 19h9"/></svg></span>
+              <span class="ot"><b>自定义 rclone 地址</b><i>粘 rclone.conf 配置段，支持 70 种存储</i></span>
+              <span class="chk">✓</span>
+            </button>
+          </div>
+        </div>
+        <label class="fld"><span>连接名称</span>
+          <input class="demo" placeholder="例如：我的 115 网盘"></label>
+      </div>
+      <div class="m-foot"><button class="btn-c">取消</button><button class="btn-p">保存</button></div>
+    </div>
+  </section>
+
+  <!-- B -->
+  <section class="scheme">
+    <div class="sh-head"><span class="tag">方案 B</span><h2 class="sh-title">列表行 · 跟着 iOS 设置页走</h2></div>
+    <p class="sh-note">一行一个，最不容易点错，手机上最舒服。缺点是最长（5 行约 280px），弹窗要往下滚一点。</p>
+    <div class="modal">
+      <div class="m-head"><h3>添加备份目的地</h3><button class="m-x">✕</button></div>
+      <div class="m-body">
+        <div class="fld">
+          <span>类型</span>
+          <div class="opt-list" id="listB">
+            <button class="opt-row on">
+              <span class="oi"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6.66 18C4.09 18 2 15.99 2 13.52s2.09-4.48 4.66-4.48c.39-1.76 1.79-3.2 3.67-3.77 1.88-.57 3.96-.19 5.45 1 1.49 1.19 2.16 3.01 1.77 4.77h.99c1.91 0 3.46 1.56 3.46 3.49S20.45 18 18.54 18H6.66"/></svg></span>
+              <span class="ot"><b>WebDAV</b><i>坚果云、Nextcloud、OpenList</i></span>
+              <span class="rchk">✓</span>
+            </button>
+            <button class="opt-row">
+              <span class="oi"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11h18M4 11l2-7h12l2 7M3 11v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M7 16h.01"/></svg></span>
+              <span class="ot"><b>本机 / 外接硬盘</b><i>直接写目录，不经中转</i></span>
+              <span class="rchk">✓</span>
+            </button>
+            <button class="opt-row">
+              <span class="oi"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+              <span class="ot"><b>SMB 共享</b><i>Windows 共享、其他 NAS</i></span>
+              <span class="rchk">✓</span>
+            </button>
+            <button class="opt-row">
+              <span class="oi"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg></span>
+              <span class="ot"><b>SFTP</b><i>SSH 账号或密钥登录</i></span>
+              <span class="rchk">✓</span>
+            </button>
+            <button class="opt-row">
+              <span class="oi"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l5-5-5-5M11 19h9"/></svg></span>
+              <span class="ot"><b>自定义 rclone 地址</b><i>粘 rclone.conf，支持 70 种存储</i></span>
+              <span class="rchk">✓</span>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="m-foot"><button class="btn-c">取消</button><button class="btn-p">保存</button></div>
+    </div>
+  </section>
+
+  <!-- C -->
+  <section class="scheme">
+    <div class="sh-head"><span class="tag">方案 C</span><h2 class="sh-title">横向滑动 chip</h2></div>
+    <p class="sh-note">最省高度（只占 40px），但第 4、5 个要滑才能看见，可发现性差。适合选项数固定且常用的场景，5 个的话不推荐。</p>
+    <div class="modal">
+      <div class="m-head"><h3>添加备份目的地</h3><button class="m-x">✕</button></div>
+      <div class="m-body">
+        <div class="fld">
+          <span>类型</span>
+          <div class="chips" id="chipsC">
+            <button class="chip on"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.66 18C4.09 18 2 15.99 2 13.52s2.09-4.48 4.66-4.48c.39-1.76 1.79-3.2 3.67-3.77 1.88-.57 3.96-.19 5.45 1 1.49 1.19 2.16 3.01 1.77 4.77h.99c1.91 0 3.46 1.56 3.46 3.49S20.45 18 18.54 18H6.66"/></svg>WebDAV</button>
+            <button class="chip"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11h18M4 11l2-7h12l2 7M3 11v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/></svg>本机 / 外接硬盘</button>
+            <button class="chip">SMB 共享</button>
+            <button class="chip">SFTP</button>
+            <button class="chip">自定义 rclone</button>
+          </div>
+        </div>
+        <label class="fld"><span>连接名称</span>
+          <input class="demo" placeholder="例如：我的 115 网盘"></label>
+      </div>
+      <div class="m-foot"><button class="btn-c">取消</button><button class="btn-p">保存</button></div>
+    </div>
+  </section>
+
+  <!-- D -->
+  <section class="scheme">
+    <div class="sh-head"><span class="tag">方案 D</span><h2 class="sh-title">紧凑方块（改动最小）</h2></div>
+    <p class="sh-note">只把现在的胶囊换成等高等宽的方块、去掉白色浮层。改 CSS 几行就能上，但没解决「不知道 rclone 是什么」的问题。</p>
+    <div class="modal">
+      <div class="m-head"><h3>添加备份目的地</h3><button class="m-x">✕</button></div>
+      <div class="m-body">
+        <div class="fld">
+          <span>类型</span>
+          <div class="opt-tiles" id="tilesD">
+            <button class="tile on">WebDAV</button>
+            <button class="tile">本机 / 外接硬盘</button>
+            <button class="tile">SMB 共享</button>
+            <button class="tile">SFTP</button>
+            <button class="tile wide">自定义 rclone 地址</button>
+          </div>
+        </div>
+        <label class="fld"><span>连接名称</span>
+          <input class="demo" placeholder="例如：我的 115 网盘"></label>
+      </div>
+      <div class="m-foot"><button class="btn-c">取消</button><button class="btn-p">保存</button></div>
+    </div>
+  </section>
+
+  <!-- 窄屏 -->
+  <section class="scheme">
+    <div class="sh-head"><span class="tag">窄屏</span><h2 class="sh-title">390px 手机宽度下的 A 与 D</h2></div>
+    <p class="sh-note">A 在手机上仍是 2 列，说明文字缩到 10.5px 仍可读；D 的「本机 / 外接硬盘」会换行，需要调整字号或改成单列。</p>
+    <div class="narrow-row">
+      <div>
+        <div class="phone">
+          <div class="m-head"><h3>添加备份目的地</h3><button class="m-x">✕</button></div>
+          <div class="m-body">
+            <div class="fld"><span>类型</span>
+              <div class="opt-grid">
+                <button class="opt-card on"><span class="oi"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.66 18C4.09 18 2 15.99 2 13.52s2.09-4.48 4.66-4.48c.39-1.76 1.79-3.2 3.67-3.77 1.88-.57 3.96-.19 5.45 1 1.49 1.19 2.16 3.01 1.77 4.77h.99c1.91 0 3.46 1.56 3.46 3.49S20.45 18 18.54 18H6.66"/></svg></span><span class="ot"><b>WebDAV</b><i>坚果云、OpenList</i></span><span class="chk">✓</span></button>
+                <button class="opt-card"><span class="oi"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11h18M4 11l2-7h12l2 7M3 11v7a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/></svg></span><span class="ot"><b>本机 / 硬盘</b><i>写进目录</i></span></button>
+                <button class="opt-card"><span class="oi"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span><span class="ot"><b>SMB 共享</b><i>Windows 共享</i></span></button>
+                <button class="opt-card"><span class="oi"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/></svg></span><span class="ot"><b>SFTP</b><i>SSH 账号</i></span></button>
+                <button class="opt-card" style="grid-column:1/-1"><span class="oi"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17l5-5-5-5M11 19h9"/></svg></span><span class="ot"><b>自定义 rclone</b><i>70 种存储</i></span></button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="cap">A · 图标卡片</p>
+      </div>
+      <div>
+        <div class="phone">
+          <div class="m-head"><h3>添加备份目的地</h3><button class="m-x">✕</button></div>
+          <div class="m-body">
+            <div class="fld"><span>类型</span>
+              <div class="opt-tiles" style="grid-template-columns:1fr">
+                <button class="tile on" style="height:44px;font-size:13.5px">WebDAV</button>
+                <button class="tile" style="height:44px;font-size:13.5px">本机 / 外接硬盘</button>
+                <button class="tile" style="height:44px;font-size:13.5px">SMB 共享</button>
+                <button class="tile" style="height:44px;font-size:13.5px">SFTP</button>
+                <button class="tile" style="height:44px;font-size:13.5px">自定义 rclone 地址</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="cap">D · 改单列后</p>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+function toggleTheme(){
+  const r=document.documentElement;
+  const dark=r.dataset.theme==='dark';
+  r.dataset.theme=dark?'light':'dark';
+  document.querySelector('.tbtn').textContent=dark?'切换深色':'切换浅色';
+}
+// 各方案独立选中
+function bindAll(sel,cls){
+  document.querySelectorAll(sel).forEach(group=>{
+    group.querySelectorAll(cls).forEach(btn=>{
+      btn.addEventListener('click',()=>{
+        group.querySelectorAll(cls).forEach(b=>b.classList.remove('on'));
+        btn.classList.add('on');
+      });
+    });
+  });
+}
+bindAll('#gridA','.opt-card');
+bindAll('#listB','.opt-row');
+bindAll('#chipsC','.chip');
+bindAll('#tilesD','.tile');
+</script>
+</body>
+</html>

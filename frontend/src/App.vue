@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import BDrop from "./BDrop.vue";
 import CloudPicker from "./CloudPicker.vue";
 import TPick from "./TPick.vue";
@@ -765,6 +765,31 @@ const repoModal = reactive({
   savingText: "",
   form: { id: "", name: "", cloud: "webdav", subdir: "", uri: "", password: "", remote: "", dav_url: "", dav_user: "", dav_pass: "", dav_vendor: "other", brand: "auto", showPass: false, local_path: "", srv_host: "", srv_port: 0, srv_user: "", srv_pass: "", srv_share: "", srv_key_file: "", conf_text: "" },
 });
+// 目的地类型 chip 条：可滑动时两端淡出，打开弹窗时把选中项带进视口
+const chipsBox = ref(null);
+const chipsScroll = reactive({ more: false, end: false });
+function syncChipsScroll() {
+  const b = chipsBox.value;
+  if (!b) return;
+  const max = b.scrollWidth - b.clientWidth;
+  chipsScroll.more = max - b.scrollLeft > 2;
+  chipsScroll.end = b.scrollLeft > 2;
+}
+function chipIntoView() {
+  const b = chipsBox.value;
+  if (!b) return;
+  syncChipsScroll();
+  const el = b.querySelector(".type-chip.on");
+  if (!el) return;
+  const max = b.scrollWidth - b.clientWidth;
+  if (max <= 2) return;
+  const left = el.getBoundingClientRect().left - b.getBoundingClientRect().left + b.scrollLeft;
+  // 已经完整可见就不动它，避免点一下自己滑一下
+  if (left >= b.scrollLeft && left + el.offsetWidth <= b.scrollLeft + b.clientWidth) return;
+  const target = left - (b.clientWidth - el.offsetWidth) / 2;
+  b.scrollTo({ left: Math.max(0, Math.min(target, max)), behavior: "smooth" });
+  setTimeout(syncChipsScroll, 320);
+}
 // 本机 / 外接硬盘目的地体检
 const localTest = reactive({ busy: false, ok: null, msg: "", free: 0, isRepo: false });
 // SMB / SFTP 连接测试
@@ -959,6 +984,7 @@ function openRepo(repo) {
     customTest.ok = null; customTest.msg = "";
     customPass.plain = ""; customPass.msg = "";
   }
+  nextTick(chipIntoView);
 }
 function onCloudChange() {
   if (repoModal.form.cloud !== "other" && repoModal.form.cloud !== "webdav") repoModal.form.subdir = "飞牛加密备份";
@@ -1098,6 +1124,7 @@ function setRepoType(t) {
     f.srv_port = t === "smb" ? 445 : 22;
   }
   if (t !== "other" && t !== "smb" && t !== "sftp") f.uri = "";
+  nextTick(chipIntoView);
 }
 async function saveRepo() {
   if (repoModal.saving) return;
@@ -2758,6 +2785,7 @@ onMounted(() => {
   window.addEventListener("touchmove", ptrOnMove, { passive: false });
   window.addEventListener("touchend", ptrOnEnd, { passive: true });
   window.addEventListener("touchcancel", ptrOnEnd, { passive: true });
+  window.addEventListener("resize", syncChipsScroll);
 });
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer);
@@ -2769,6 +2797,7 @@ onUnmounted(() => {
   window.removeEventListener("touchmove", ptrOnMove);
   window.removeEventListener("touchend", ptrOnEnd);
   window.removeEventListener("touchcancel", ptrOnEnd);
+  window.removeEventListener("resize", syncChipsScroll);
   document.removeEventListener("visibilitychange", onPageVisible);
   // 保险：组件销毁时解除滚动锁，避免 body 卡在 fixed
   unlockBody();
@@ -4428,12 +4457,17 @@ const mHead = computed(() => {
         <div class="modal-body">
           <div class="fld">
             <span>类型</span>
-            <div class="seg grid2">
-              <button type="button" :class="{ on: repoModal.form.cloud === 'webdav' }" @click="setRepoType('webdav')">WebDAV</button>
-              <button type="button" :class="{ on: repoModal.form.cloud === 'local' }" @click="setRepoType('local')">本机 / 外接硬盘</button>
-              <button type="button" :class="{ on: repoModal.form.cloud === 'smb' }" @click="setRepoType('smb')">SMB 共享</button>
-              <button type="button" :class="{ on: repoModal.form.cloud === 'sftp' }" @click="setRepoType('sftp')">SFTP</button>
-              <button type="button" class="span2" :class="{ on: repoModal.form.cloud === 'other' }" @click="setRepoType('other')">自定义 rclone 地址</button>
+            <div
+              class="type-chips"
+              ref="chipsBox"
+              :class="{ 'fade-r': chipsScroll.more, 'fade-l': chipsScroll.end }"
+              @scroll.passive="syncChipsScroll"
+            >
+              <button type="button" class="type-chip" :class="{ on: repoModal.form.cloud === 'webdav' }" @click="setRepoType('webdav')">WebDAV</button>
+              <button type="button" class="type-chip" :class="{ on: repoModal.form.cloud === 'local' }" @click="setRepoType('local')">本机 / 外接硬盘</button>
+              <button type="button" class="type-chip" :class="{ on: repoModal.form.cloud === 'smb' }" @click="setRepoType('smb')">SMB 共享</button>
+              <button type="button" class="type-chip" :class="{ on: repoModal.form.cloud === 'sftp' }" @click="setRepoType('sftp')">SFTP</button>
+              <button type="button" class="type-chip" :class="{ on: repoModal.form.cloud === 'other' }" @click="setRepoType('other')">自定义 rclone</button>
             </div>
           </div>
           <label class="fld">
@@ -5324,10 +5358,33 @@ html.scroll-locked body {
 .seg button.on { background: var(--cell); color: var(--c-blue); font-weight: 600; box-shadow: 0 1px 3px rgba(16,24,40,.08); }
 .seg.wrap { flex-wrap: wrap; }
 .seg.wrap button { flex: 1 1 40%; }
-/* 目的地类型：2 列网格，奇数项（自定义）占满整行 */
-.seg.grid2 { display: grid; grid-template-columns: 1fr 1fr; }
-.seg.grid2 button { width: 100%; }
-.seg.grid2 button.span2 { grid-column: 1 / -1; }
+/* 目的地类型：横向 chip，一行 5 项，窄屏可左右滑 */
+.type-chips {
+  display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden;
+  padding: 1px 0 2px; scrollbar-width: none; -webkit-overflow-scrolling: touch;
+  scroll-snap-type: x proximity; scroll-padding-left: 2px;
+}
+.type-chips::-webkit-scrollbar { display: none; }
+.type-chip {
+  flex: 0 0 auto; display: inline-flex; align-items: center; height: 38px; padding: 0 15px;
+  border-radius: 19px; border: 1px solid var(--sep2); background: transparent;
+  color: var(--t2); font-family: inherit; font-size: 13.5px; font-weight: 600;
+  white-space: nowrap; cursor: pointer; scroll-snap-align: start;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.type-chip:hover { background: var(--fill-subtle); }
+.type-chip.on { background: var(--c-blue); border-color: var(--c-blue); color: #fff; }
+.type-chip.on:hover { background: var(--c-blue-h); border-color: var(--c-blue-h); }
+/* 还能滑时，右侧淡出一点，提示后面还有选项 */
+.type-chips.fade-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%); mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%); }
+.type-chips.fade-l { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px); mask-image: linear-gradient(to right, transparent 0, #000 28px); }
+.type-chips.fade-l.fade-r {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
+}
+@media (max-width: 640px) {
+  .type-chip { height: 40px; padding: 0 14px; font-size: 13px; }
+}
 /* 云盘挂载点标签：能当来源，不能当仓库目标 */
 .ro-tag {
   font-style: normal; font-size: 10.5px; line-height: 1;

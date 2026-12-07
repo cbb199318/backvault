@@ -11,7 +11,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APPDIR="encbackup"
-FNPACK="../tools/fnpack"
+# 默认用仓库自带的 fnpack；需要签名打包时用官方 1.3.x（带 cert 子命令）：
+#   FNPACK=/Volumes/WorkSSD/workspace/tools/fnpack ./build.sh
+FNPACK="${FNPACK:-../tools/fnpack}"
 
 echo "== 1/4 前端构建 (Vue3 + Vite) =="
 (cd frontend && npm install --silent && npm run build)
