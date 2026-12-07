@@ -301,6 +301,14 @@ gh release create v0.4.5 dist/release/v0.4.5/* --latest
 - 云盘 WebDAV 凭证仅存于本地 `rclone.conf`
 - 请勿将本地数据目录（`data/`、`backup-*/`）提交到版本库或泄露，其中含真实凭据
 
+## 赞赏
+
+这个项目是业余时间写的，不收费、没有广告，也没有需要付费解锁的功能。如果它帮你保住了数据、省下了折腾的时间，可以用微信扫码请我喝杯咖啡——完全自愿，不打赏也一样能一直用。
+
+<img src="docs/donate/wechat.png" alt="微信赞赏码" width="240">
+
+（这是微信赞赏码，扫码直接赞赏，不用加好友。）
+
 ## License
 
 [MIT](./LICENSE)

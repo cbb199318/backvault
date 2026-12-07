@@ -8178,6 +8178,8 @@ button.set-row:active { background: var(--fill); }
 .donate-qr .donate-grid { display: flex; gap: 20px; justify-content: center; flex-wrap: wrap; }
 .donate-qr .donate-item { display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .donate-qr .donate-item img { width: 172px; height: 172px; object-fit: contain; border-radius: 14px; background: #fff; margin: 0; }
+/* 只有一张码时放大一点：172 放在 440 宽的弹窗里显得空 */
+.donate-qr .donate-item:only-child img { width: 210px; height: 210px; }
 .donate-qr .donate-item span { font-size: 13px; font-weight: 500; color: var(--t2); }
 @media (max-width: 520px) {
   .donate-qr { width: 100%; }
