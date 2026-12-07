@@ -112,6 +112,7 @@ type manifest struct {
 
 var (
 	headRe  = regexp.MustCompile(`^##\s+v?(\d+\.\d+\.\d+\S*)\s*(?:[（(]?\s*(\d{4}-\d{2}-\d{2})\s*[)）]?)?`)
+	ordRe   = regexp.MustCompile(`^\d+\.\s+`)
 	mdStrip = strings.NewReplacer("**", "", "`", "")
 	assetRe = regexp.MustCompile(`-(linux-[a-z0-9]+)\.tar\.gz$`)
 )
@@ -144,6 +145,9 @@ func parseChangelog(p string, limit int) []note {
 		switch {
 		case strings.HasPrefix(t, "- "):
 			cur.Items = append(cur.Items, mdStrip.Replace(strings.TrimPrefix(t, "- ")))
+		case ordRe.MatchString(t):
+			// 有序列表（"1. xxx"）：序号由前端 <ol> 渲染，这里只留文本
+			cur.Items = append(cur.Items, mdStrip.Replace(ordRe.ReplaceAllString(t, "")))
 		case t != "" && len(cur.Items) > 0 && strings.HasPrefix(line, " "):
 			prev := cur.Items[len(cur.Items)-1]
 			t = mdStrip.Replace(t)

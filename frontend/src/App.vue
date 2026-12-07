@@ -5697,7 +5697,7 @@ const mHead = computed(() => {
           <div class="upd-notes" v-if="upd?.notes?.length">
             <div class="upd-note" v-for="n in upd.notes" :key="n.version">
               <div class="upd-note-h">v{{ n.version }}<span v-if="n.date">{{ n.date }}</span></div>
-              <ul><li v-for="(it, i) in n.items" :key="i">{{ it }}</li></ul>
+              <ol><li v-for="(it, i) in n.items" :key="i">{{ it }}</li></ol>
             </div>
           </div>
 
@@ -7835,7 +7835,7 @@ html.scroll-locked body {
 .upd-note + .upd-note { border-top: 1px dashed var(--sep); }
 .upd-note-h { font-weight: 600; font-size: 13.5px; color: var(--t1); margin-bottom: 6px; display: flex; gap: 8px; align-items: baseline; }
 .upd-note-h span { font-weight: 400; font-size: 12px; color: var(--t3); }
-.upd-note ul { margin: 0; padding-left: 18px; }
+.upd-note ul, .upd-note ol { margin: 0; padding-left: 20px; }
 .upd-note li { font-size: 12.5px; color: var(--t2); line-height: 1.65; }
 .upd-prog { margin: 6px 0 12px; }
 .upd-prog-bar { height: 6px; border-radius: 3px; background: var(--fill); overflow: hidden; }
