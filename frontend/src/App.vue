@@ -5697,7 +5697,7 @@ const mHead = computed(() => {
           <div class="upd-notes" v-if="upd?.notes?.length">
             <div class="upd-note" v-for="n in upd.notes" :key="n.version">
               <div class="upd-note-h">v{{ n.version }}<span v-if="n.date">{{ n.date }}</span></div>
-              <ol><li v-for="(it, i) in n.items" :key="i">{{ it }}</li></ol>
+              <ul><li v-for="(it, i) in n.items" :key="i">{{ it }}</li></ul>
             </div>
           </div>
 
