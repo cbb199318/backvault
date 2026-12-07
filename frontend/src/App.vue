@@ -4484,7 +4484,7 @@ const mHead = computed(() => {
                   <span>自定义大小（4–128 MiB，留空 = 自动）</span>
                   <input type="number" v-model="wiz.form.pack_size" min="4" max="128" step="1" placeholder="自动" @blur="packBlur" />
                 </label>
-                <div class="hint-box">加密后的数据按块打包上传，<b>一块就是一次写入请求</b>。文件多、或目的地是网盘（115、天翼、OpenList）时，调大到 <b>32–64 MiB</b> 能明显减少请求数，也更不容易撞上写入限流。<b>4–128 MiB 之间可任意填</b>（restic 的硬上限就是 128，再大直接报错）；只影响之后新增的块，仓库里已有的块不会重打包。</div>
+                <div class="hint-box">加密后的数据按块打包上传，云盘 <b>data/</b> 目录里看到的一个文件就是一块，也就是常说的「上传文件尺寸」。<b>一块就是一次写入请求</b>。文件多、或目的地是网盘（115、天翼、OpenList）时，调大到 <b>32–64 MiB</b> 能明显减少请求数，也更不容易撞上写入限流。<b>4–128 MiB 之间可任意填</b>（restic 的硬上限就是 128，再大直接报错）；只影响之后新增的块，仓库里已有的块不会重打包。</div>
               </div>
 
             </div>
