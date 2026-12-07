@@ -1,5 +1,5 @@
 appname=encbackup
-version               = 0.5.5
+version               = 0.5.6
 display_name=量子密备
 desc=基于 restic 的加密备份与快照还原应用。向导式创建任务，定时把指定目录加密备份到本机或外接硬盘、SMB / SFTP 共享、天翼云盘 / 115 网盘、任意 WebDAV（OpenList 挂载）以及自定义 rclone 远端；支持浏览仓库快照、按目录或文件精确还原、查看备份与还原历史。数据在本机加密后再上传，云端只存密文；仓库密码与云盘凭据仅保存在本机 /vol1/@appdata/encbackup，仅管理员可读，界面与接口均做掩码处理。支持桌面与手机自适应界面。
 maintainer            = cbb199318

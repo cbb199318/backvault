@@ -69,6 +69,8 @@ func parseOctal3(s string) (int, error) {
 type mountEntry struct {
 	Point  string
 	FSType string
+	Device string
+	RO     bool // 挂载参数里带 ro：这块盘当前是只读的
 }
 
 // readMounts 读一次挂载表（目录列表要判很多条，不能每条都读一遍文件）
@@ -83,9 +85,34 @@ func readMounts() []mountEntry {
 		if len(f) < 3 {
 			continue
 		}
-		out = append(out, mountEntry{Point: unescapeMount(f[1]), FSType: f[2]})
+		ro := false
+		if len(f) >= 4 {
+			// opts 形如 rw,relatime,uid=1000；按逗号切分后整体比较，避免把 errors=remount-ro 误判
+			for _, o := range strings.Split(f[3], ",") {
+				if o == "ro" {
+					ro = true
+					break
+				}
+			}
+		}
+		out = append(out, mountEntry{Point: unescapeMount(f[1]), FSType: f[2], Device: unescapeMount(f[0]), RO: ro})
 	}
 	return out
+}
+
+// mountFor：路径落在哪个挂载点上（取最长前缀匹配）
+func mountFor(table []mountEntry, p string) (mountEntry, bool) {
+	var best mountEntry
+	found := false
+	for _, m := range table {
+		if !withinRoot(p, m.Point) {
+			continue
+		}
+		if !found || len(m.Point) > len(best.Point) {
+			best, found = m, true
+		}
+	}
+	return best, found
 }
 
 // fuseIn：在给定的挂载表里找路径所属的挂载点；是 FUSE 就返回它
@@ -206,7 +233,7 @@ func checkLocalRepo(p string) localCheck {
 		}
 		out.IsRepo = isResticRepo(clean)
 		if err := probeWritable(clean); err != nil {
-			out.Err = "目录不可写：" + err.Error()
+			out.Err = writeErrHint(clean, err)
 			return out
 		}
 		out.Writable = true
@@ -217,7 +244,7 @@ func checkLocalRepo(p string) localCheck {
 		// 目录还不存在：看最近的已存在父目录能不能写
 		parent := nearestExistingDir(clean)
 		if err := probeWritable(parent); err != nil {
-			out.Err = "上级目录不可写（" + parent + "）：" + err.Error()
+			out.Err = "上级目录不可写（" + parent + "）：" + strings.TrimPrefix(writeErrHint(parent, err), "目录不可写：")
 			return out
 		}
 		out.Writable = true
@@ -234,7 +261,9 @@ func prepareLocalRepo(r *http.Request, p string) (string, localCheck, error) {
 		return "", chk, fmt.Errorf("%s", chk.Err)
 	}
 	sc := newScope(r)
-	if restricted(sc.ID) {
+	// 外接盘是「插在机器上的物理设备」，不属于任何账号的家目录，也没有按账号分目录，
+	// 所以普通用户建库时不适用「只能建在自己家目录里」这条限制（否则插盘等于白插）。
+	if restricted(sc.ID) && !isExternalPath(chk.Path) {
 		inside := false
 		for _, root := range sc.Roots {
 			if withinRoot(chk.Path, root) {
@@ -243,14 +272,14 @@ func prepareLocalRepo(r *http.Request, p string) (string, localCheck, error) {
 			}
 		}
 		if !inside {
-			return "", chk, fmt.Errorf("普通用户只能把仓库建在自己的目录里（%s）", strings.Join(sc.Display, "、"))
+			return "", chk, fmt.Errorf("普通用户只能把仓库建在自己的目录里（%s），或改选外接存储", strings.Join(sc.Display, "、"))
 		}
 	}
 	if err := os.MkdirAll(chk.Path, 0o700); err != nil {
 		return "", chk, fmt.Errorf("创建目录失败：%v", err)
 	}
 	if err := probeWritable(chk.Path); err != nil {
-		return "", chk, fmt.Errorf("目录不可写：%v", err)
+		return "", chk, fmt.Errorf("%s", writeErrHint(chk.Path, err))
 	}
 	chk.Exists, chk.IsDir, chk.Writable = true, true, true
 	chk.IsRepo = isResticRepo(chk.Path)

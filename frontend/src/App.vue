@@ -792,6 +792,33 @@ function chipIntoView() {
 }
 // 本机 / 外接硬盘目的地体检
 const localTest = reactive({ busy: false, ok: null, msg: "", free: 0, isRepo: false });
+// 外接存储：飞牛把 U 盘 / 移动硬盘挂在 /vol00/<卷标>，与内置存储空间的 /volN/<uid> 不同层，
+// 目录选择器看不到它，所以单独列一排可选，点一下就把路径填进去
+const extVols = reactive({ list: [], loading: false, err: "" });
+async function loadExternal() {
+  if (extVols.loading) return;
+  extVols.loading = true;
+  extVols.err = "";
+  try {
+    const r = await api("/api/external-volumes");
+    extVols.list = r.vols || [];
+  } catch (e) {
+    extVols.list = [];
+    extVols.err = e.message;
+  }
+  extVols.loading = false;
+}
+function pickExtVol(v) {
+  repoModal.form.local_path = v.path;
+  localTest.msg = "";
+  testLocal();
+}
+// 当前填的目录正好是某块外接盘（用来显示只读原因）
+const selExtVol = computed(() => {
+  const p = (repoModal.form.local_path || "").replace(/\/+$/, "");
+  if (!p) return null;
+  return extVols.list.find((v) => p === v.path.replace(/\/+$/, "") || p.startsWith(v.path.replace(/\/+$/, "") + "/")) || null;
+});
 // SMB / SFTP 连接测试
 const srvTest = reactive({ busy: false, ok: null, msg: "" });
 // 自定义 rclone 远端：粘贴配置后真连一次
@@ -984,6 +1011,7 @@ function openRepo(repo) {
     customTest.ok = null; customTest.msg = "";
     customPass.plain = ""; customPass.msg = "";
   }
+  loadExternal(); // 每次打开都重扫一次，插拔盘立刻反映
   nextTick(chipIntoView);
 }
 function onCloudChange() {
@@ -1124,6 +1152,7 @@ function setRepoType(t) {
     f.srv_port = t === "smb" ? 445 : 22;
   }
   if (t !== "other" && t !== "smb" && t !== "sftp") f.uri = "";
+  if (t === "local") loadExternal();
   nextTick(chipIntoView);
 }
 async function saveRepo() {
@@ -4483,6 +4512,23 @@ const mHead = computed(() => {
               </div>
               <div class="fld-hint">备份直接写进这个目录，不经过云盘，也不经 rclone 中转</div>
             </label>
+            <div class="fld" v-if="extVols.list.length">
+              <span>检测到的外接存储</span>
+              <div class="ext-row">
+                <button
+                  v-for="v in extVols.list" :key="v.path" type="button"
+                  class="ext-chip" :class="{ on: selExtVol && selExtVol.path === v.path, ro: v.ro, bad: v.err }"
+                  :disabled="!!v.err" :title="v.err || v.path" @click="pickExtVol(v)">
+                  <b>{{ v.label }}</b>
+                  <em>{{ v.err ? "无权限访问" : (v.fstype + " · " + (v.ro ? "只读" : (v.free_bytes ? fmtBytes(v.free_bytes) + " 可用" : "可写"))) }}</em>
+                </button>
+              </div>
+              <div class="fld-hint">点一下填进上面的目录；卷标就是盘的名字</div>
+            </div>
+            <div class="fld" v-if="selExtVol && (selExtVol.ro || selExtVol.err)">
+              <span>{{ selExtVol.err ? "这块盘读不到" : "这块盘是只读的" }}</span>
+              <div class="tst-bad">{{ selExtVol.err || selExtVol.hint }}</div>
+            </div>
             <div class="fld" v-if="localTest.msg">
               <span>检测结果</span>
               <div :class="localTest.ok ? 'tst-ok' : 'tst-bad'">
@@ -5375,6 +5421,22 @@ html.scroll-locked body {
 .type-chip:hover { background: var(--fill-subtle); }
 .type-chip.on { background: var(--c-blue); border-color: var(--c-blue); color: #fff; }
 .type-chip.on:hover { background: var(--c-blue-h); border-color: var(--c-blue-h); }
+/* 外接存储：卷标 + 状态，只读的用虚线与橙色字标出来 */
+.ext-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.ext-chip {
+  display: inline-flex; flex-direction: column; gap: 2px; align-items: flex-start;
+  padding: 8px 12px; border-radius: 12px; border: 1px solid var(--sep2);
+  background: transparent; color: var(--t1); font-family: inherit; cursor: pointer;
+  text-align: left; transition: background .15s, border-color .15s;
+}
+.ext-chip:hover { background: var(--fill-subtle); }
+.ext-chip.on { border-color: var(--c-blue); background: var(--fill-subtle); }
+.ext-chip.ro { border-style: dashed; }
+.ext-chip.bad { opacity: .55; cursor: not-allowed; }
+.ext-chip.bad em { color: var(--c-red); }
+.ext-chip b { font-size: 13.5px; font-weight: 600; }
+.ext-chip em { font-size: 11.5px; font-style: normal; color: var(--t3); }
+.ext-chip.ro em { color: var(--c-orange); }
 /* 还能滑时，右侧淡出一点，提示后面还有选项 */
 .type-chips.fade-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%); mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%); }
 .type-chips.fade-l { -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px); mask-image: linear-gradient(to right, transparent 0, #000 28px); }

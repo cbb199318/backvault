@@ -4912,8 +4912,9 @@ func registerRoutes(mux *http.ServeMux, base string) {
 	mux.HandleFunc(base+"/api/rclone-test", rcloneTestHandler) // 自定义 rclone 远端连接测试
 	mux.HandleFunc(base+"/api/rclone-obscure", obscureHandler) // 明文密码 → rclone obscure 密文
 	mux.HandleFunc(base+"/api/repos", reposHandler)
-	mux.HandleFunc(base+"/api/local-check", localCheckHandler)  // 本地仓库目的地体检
-	mux.HandleFunc(base+"/api/repos/verify", repoVerifyHandler) // 防 base=="" 时歧义
+	mux.HandleFunc(base+"/api/local-check", localCheckHandler)           // 本地仓库目的地体检
+	mux.HandleFunc(base+"/api/external-volumes", externalVolumesHandler) // 外接存储列表（/vol00）
+	mux.HandleFunc(base+"/api/repos/verify", repoVerifyHandler)          // 防 base=="" 时歧义
 	mux.HandleFunc(base+"/api/repos/summary", repoSummaryHandler)
 	mux.HandleFunc(base+"/api/repos/", func(w http.ResponseWriter, r *http.Request) {
 		if id := pathID(r.URL.Path, "/api/repos/"); id != "" && id != "summary" && id != "verify" && !guardRepo(w, r, id) {
