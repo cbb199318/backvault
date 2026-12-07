@@ -4985,6 +4985,11 @@ func registerRoutes(mux *http.ServeMux, base string) {
 			repoSnapshotsHandler(w, r)
 			return
 		}
+		// 完整性体检：GET 查最近一次结果，POST 开始
+		if strings.HasSuffix(r.URL.Path, "/check") {
+			repoCheckHandler(w, r)
+			return
+		}
 		// 查看仓库密码（前端下拉 👁 / 复制用）
 		if strings.HasSuffix(r.URL.Path, "/password") && r.Method == http.MethodGet {
 			id := strings.TrimSuffix(afterMarker(r.URL.Path, "/api/repos/"), "/password")
@@ -5197,6 +5202,8 @@ func main() {
 	mux.HandleFunc("/", http.HandlerFunc(serveStatic))
 
 	go scheduler()
+	// 每 7 天自动体检一次仓库（凌晨跑，见 check.go）
+	go checkScheduler()
 	// 启动自检：统计备份用户读不了的文件（缓存 12 小时，后台跑不阻塞启动）
 	loadAccessCheck()
 	startAccessCheck(false)

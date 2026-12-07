@@ -3011,6 +3011,62 @@ function ntSummary(c) {
     return c.url || "";
   }
 }
+
+// ---------------- 仓库完整性体检 ----------------
+// restic check 要看索引、每个 pack 的头、每棵树的引用，云盘上可能要几分钟，
+// 所以是「点一下 → 后台跑 → 轮询结果」，不是同步等。
+const checks = reactive({}); // repoId → 最近一次结果
+const checkBusy = reactive({}); // repoId → 是否正在跑
+async function loadCheck(repoId) {
+  if (!repoId) return;
+  try {
+    const r = await api(`/api/repos/${repoId}/check`);
+    checks[repoId] = r;
+    if (r && r.running) checkBusy[repoId] = true;
+  } catch {
+    /* 体检结果拿不到不影响别的功能 */
+  }
+}
+async function runCheck(repo) {
+  if (!repo || checkBusy[repo.id]) return;
+  checkBusy[repo.id] = true;
+  try {
+    await api(`/api/repos/${repo.id}/check`, { method: "POST" });
+    showToast("已开始体检，完成后结果会显示在这里");
+    pollCheck(repo.id, 0);
+  } catch (e) {
+    checkBusy[repo.id] = false;
+    showToast(e.message, "bad");
+  }
+}
+// 每 5 秒问一次，最多问 24 分钟（后端超时是 2 小时，这里只是别把界面无休止地转下去）
+function pollCheck(id, n) {
+  if (n > 288) {
+    checkBusy[id] = false;
+    return;
+  }
+  setTimeout(async () => {
+    await loadCheck(id);
+    const r = checks[id];
+    if (r && r.running) {
+      pollCheck(id, n + 1);
+      return;
+    }
+    checkBusy[id] = false;
+    if (r && r.ok) showToast("体检通过：索引、数据包、快照结构都完好");
+    else if (r && !r.none) showToast("体检发现问题，看仓库详情里的说明", "bad");
+  }, 5000);
+}
+function checkInfo(id) {
+  const r = checks[id];
+  if (checkBusy[id] || (r && r.running)) return { dot: "run", title: "正在体检…", sub: "大仓库可能要几分钟，可以先去用别的功能", errs: [] };
+  if (!r || r.none) return { dot: "bad", title: "还没有体检过", sub: "备份成功不等于数据完好，建议每月点一次", errs: [] };
+  if (r.ok) return { dot: "ok", title: "结构完好", sub: `${r.finished_at} · 耗时 ${r.duration_sec} 秒 · ${r.trigger === "weekly" ? "自动" : "手动"}`, errs: [] };
+  return { dot: "bad", title: "发现问题", sub: r.summary || r.finished_at, errs: r.errors || [] };
+}
+watch(setRepoId, (id) => {
+  if (id) loadCheck(id);
+});
 // 下载：fetch 成 blob 再触发保存，飞牛的 iframe 里 window.open 可能被拦
 async function downloadFile(path, name) {
   const r = await fetch(API.value + path);
@@ -4338,6 +4394,27 @@ const mHead = computed(() => {
                 <div class="set-row noic"><span class="set-g"><b>仓库地址</b></span><span class="set-v mono set-ellip" :title="setRepo.uri">{{ setRepo.uri }}</span></div>
                 <div class="set-row noic" v-if="setRepo.dav_url"><span class="set-g"><b>WebDAV</b></span><span class="set-v set-ellip">{{ setRepo.dav_user }} @ {{ setRepo.dav_url }}</span></div>
                 <button class="set-row noic" @click="verifyRepo(setRepo)"><span class="set-g set-link">检测连接</span></button>
+              </div>
+
+              <div class="set-hdr">完整性</div>
+              <div class="set-group">
+                <div class="set-row noic">
+                  <span class="set-g">
+                    <b>{{ checkInfo(setRepo.id).title }}</b>
+                    <small>{{ checkInfo(setRepo.id).sub }}</small>
+                  </span>
+                  <span class="set-dot" :class="checkInfo(setRepo.id).dot"></span>
+                </div>
+                <button class="set-row noic" :disabled="checkBusy[setRepo.id]" @click="runCheck(setRepo)">
+                  <span class="set-g set-link">{{ checkBusy[setRepo.id] ? "正在体检…" : "立即体检" }}</span>
+                </button>
+              </div>
+              <div class="set-foot" v-if="checkInfo(setRepo.id).errs.length">
+                <div class="tst-bad" v-for="(e, i) in checkInfo(setRepo.id).errs.slice(0, 5)" :key="i">{{ e }}</div>
+                这些问题说明仓库里有东西对不上。先别删仓库：未受影响的快照通常还能还原，尽早把重要数据取出来，再看日志排查。
+              </div>
+              <div class="set-foot" v-else>
+                restic 会核对索引与实际数据包是否对得上、每棵树引用的数据是否都在。它不读全部数据（云盘上代价太大），但足以发现「备份已经悄悄坏了」。每 7 天凌晨自动跑一次。
               </div>
 
               <div class="set-hdr">加密密码</div>
