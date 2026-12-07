@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // 2026-12-07 用户实测日志：外接盘上的仓库属于别的 UID，建不了锁
 const realLockDenied = `unable to create lock in backend: open /vol00/ST4000VN008-2DR166/TS564_Photos/locks/93069305cfefd1e789273c8c734d8ca7bfac26df04fb856b02f7e4917e6cf286-tmp-2017873935: permission denied`
@@ -83,4 +87,62 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// makeFakeRepo：造一个最小的 restic 仓库结构（config 文件 + data/locks 目录）
+func makeFakeRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config"), []byte(`{"version":2}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"data", "locks", "index", "snapshots", "keys"} {
+		if err := os.Mkdir(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// 目录里已有仓库但写不进去 → 要指出「这是别人的库」，并把「删掉重建」作为首选解法
+func TestCheckLocalRepoForeignRepo(t *testing.T) {
+	dir := makeFakeRepo(t)
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Skip("当前环境无法改目录权限")
+	}
+	defer os.Chmod(dir, 0o755)
+
+	res := checkLocalRepo(dir)
+	if res.Writable {
+		t.Skip("以特权账号运行，写探针测不出权限差异")
+	}
+	if !res.IsRepo {
+		t.Fatal("应识别出目录里已有仓库")
+	}
+	if !contains(res.Err, "已经有一个加密备份库") {
+		t.Fatalf("应提示这是别人的库，实际：%s", res.Err)
+	}
+	if !contains(res.Err, "删掉") {
+		t.Fatalf("应把「删掉重建」作为首选解法，实际：%s", res.Err)
+	}
+}
+
+// 空目录但写不进去 → 走权限提示，给出 chown 命令
+func TestCheckLocalRepoEmptyNotWritable(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Skip("当前环境无法改目录权限")
+	}
+	defer os.Chmod(dir, 0o755)
+
+	res := checkLocalRepo(dir)
+	if res.Writable {
+		t.Skip("以特权账号运行，写探针测不出权限差异")
+	}
+	if contains(res.Err, "已经有一个加密备份库") {
+		t.Fatalf("空目录不该说成已有仓库：%s", res.Err)
+	}
+	if !contains(res.Err, "chown") {
+		t.Fatalf("应给出可执行的修法，实际：%s", res.Err)
+	}
 }

@@ -233,7 +233,13 @@ func checkLocalRepo(p string) localCheck {
 		}
 		out.IsRepo = isResticRepo(clean)
 		if err := probeWritable(clean); err != nil {
-			out.Err = writeErrHint(clean, err)
+			// 目录里已经有一个仓库、但当前账号写不进去：这是「别人的仓库」，不是普通权限问题。
+			// 最典型是把别的 NAS 的盘拔过来直接插上，仓库连同 locks/ 一起来了，属主还是原机器账号。
+			if out.IsRepo {
+				out.Err = foreignRepoHint(clean)
+			} else {
+				out.Err = writeErrHint(clean, err)
+			}
 			return out
 		}
 		out.Writable = true

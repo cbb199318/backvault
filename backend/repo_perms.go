@@ -24,6 +24,21 @@ func repoPermHint() string {
 		u, u, u)
 }
 
+// foreignRepoHint 目录里已经有仓库、但当前账号写不进去时的提示。
+//
+// 实测场景（2026-12-07 用户）：盘从威联通 TS-564 上拔下来插到飞牛，
+// 仓库连同 locks/ 一起带过来了，属主是原机器的账号，encbackup 能读不能写。
+// 用户最后的解法是「删掉这个目录，让应用重建」——对没有历史数据要救的人来说这就是最优解，
+// 所以提示要把这条放在前面，chown 只作为「库里还有要保留的备份」时的备选。
+func foreignRepoHint(dir string) string {
+	u := appUser()
+	return fmt.Sprintf("这个目录里已经有一个加密备份库，但当前账号（%s）只有读权限。"+
+		"多半是这块盘从别的 NAS 上拔下来时，把原来的仓库一起带过来了。"+
+		"如果库里没有要保留的备份，删掉这个目录、让应用重新建一个就行；"+
+		"如果里面还有要留的备份，先在 NAS 终端执行 sudo chown -R %s:%s %q 再重试。",
+		u, u, u, dir)
+}
+
 // repoReadOnlyHint 仓库所在文件系统只读时的提示
 func repoReadOnlyHint() string {
 	return "仓库所在的盘是只读挂载，写不进锁文件和索引。请先确认盘的写保护开关已关闭、" +
