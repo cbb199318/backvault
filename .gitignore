@@ -34,3 +34,6 @@ encbackup/app/server/public/
 dist/
 encbackup/app/server/VERSION
 *.key
+
+# 安装包校验文件
+*.fpk.md5
