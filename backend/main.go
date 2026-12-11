@@ -5351,6 +5351,7 @@ func registerRoutes(mux *http.ServeMux, base string) {
 	})
 	registerSettingsRoutes(mux, base)
 	registerUpdateRoutes(mux, base)
+	registerDiagRoutes(mux, base)
 	mux.HandleFunc(base+"/api/restores", restoresHandler)
 	mux.HandleFunc(base+"/api/restores/", restoreSubHandler)
 	mux.HandleFunc(base+"/api/hello", func(w http.ResponseWriter, r *http.Request) {
@@ -5448,6 +5449,12 @@ func main() {
 	// 存储空间可见性：应用以专用用户运行时，未被授权的卷可能连 stat 都失败（issue #3）。
 	// 先把卷根清单写进日志；每个账号首次打开界面时还会补一条家目录明细。
 	logVolumeRoots()
+	// 启动环境快照：用户反馈「看不到目录」时，先看这一条就够判断是授权还是 ACL
+	diagLog("INFO", "env", identity{}, "应用启动",
+		"version", appVersion, "builtin", builtinVersion(),
+		"uid", os.Geteuid(), "run_user", runUserName(),
+		"socket_mode", socketMode(),
+		"authorized_env", nonEmpty(os.Getenv("TRIM_DATA_ACCESSIBLE_PATHS"), "（空）"))
 
 	// 注意：分发包内不预置任何 rclone 远端/仓库（避免泄露开发者环境配置）。
 	// 首次使用请在 Web UI「云端仓库」中自行添加。
@@ -5519,7 +5526,7 @@ func main() {
 		if !restricted {
 			_ = os.Chmod(socketPath, 0o666)
 		}
-		if err := http.Serve(l, mux); err != nil {
+		if err := http.Serve(l, diagMiddleware(mux)); err != nil {
 			panic(err)
 		}
 		return
@@ -5527,5 +5534,5 @@ func main() {
 
 	port := env("PORT", "5175")
 	host := env("HOST", "localhost")
-	_ = http.ListenAndServe(host+":"+port, basicAuth(mux))
+	_ = http.ListenAndServe(host+":"+port, diagMiddleware(basicAuth(mux)))
 }

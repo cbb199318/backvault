@@ -20,6 +20,21 @@ function showToast(msg, type = "ok") {
   toast.type = type;
   toast.show = true;
   setTimeout(() => (toast.show = false), 3200);
+  // 所有报错提示都进诊断日志：用户截图只拍得到一句话，
+  // 但「什么时候、在哪个页面、点什么之后报的」这些只有这里知道。
+  if (type === "bad") diag("toast_err", msg, { tab: nav.value, dlg: dlgContext() });
+}
+
+// dlgContext 当前打开着哪个弹窗（报错时用来判断用户当时在干什么）
+function dlgContext() {
+  try {
+    if (browser?.show) return "browser";
+    if (srcEdit?.show) return "src_edit";
+    if (settings?.show) return "settings";
+    if (updDlg?.show) return "update";
+    if (acDlg?.show) return "access_check";
+  } catch (e) {}
+  return "";
 }
 
 async function api(path, opts = {}) {
@@ -30,6 +45,60 @@ async function api(path, opts = {}) {
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
   return data;
+}
+
+// ---------------------------------------------------------------------------
+// 诊断埋点
+//
+// 用户反馈「这里没有那个没有」时，光靠一句描述分不清是没授权、没权限，
+// 还是他点错了地方。所以把「用户做了什么 + 界面拿到什么结果」也记一笔，
+// 和后台的接口日志拼在一起，导出成诊断包就能复盘。
+//
+// 只记事件和结果，绝不记密码；失败也不能影响主流程。
+// ---------------------------------------------------------------------------
+const DIAG_EVENTS = new Set([
+  "app_boot", "open_picker", "no_roots", "browse_fail", "empty_dirs",
+  "pick_dup", "pick_path", "reload_scope", "scope_changed", "toast_err",
+  "tab_open", "export_diag",
+]);
+let diagLast = { msg: "", at: 0 };
+function diag(event, detail = "", info = {}) {
+  try {
+    // 同一条报错在 5 秒内只记一次，避免一次失败刷出十几行
+    const fp = event + "|" + detail;
+    const now = Date.now();
+    if (diagLast.msg === fp && now - diagLast.at < 5000) return;
+    diagLast = { msg: fp, at: now };
+    api("/api/diag/ui", {
+      method: "POST",
+      body: JSON.stringify({ event, detail: String(detail || ""), info }),
+    }).catch(() => {});
+  } catch (e) { /* 埋点永远不影响主流程 */ }
+}
+
+// 首屏把环境报一次：远程访问 / 手机 / 局域网，看日志一眼能分清
+function diagBoot() {
+  let net = "";
+  try { net = navigator.connection?.effectiveType || ""; } catch (e) {}
+  diag("app_boot", "打开界面", {
+    ver: status.value?.version || "",
+    roots: USER_ROOTS.value.length,
+    home: HOME_ROOT.value || "",
+    socket: status.value?.socket_mode,
+    admin: status.value?.auth?.admin,
+    user: status.value?.auth?.name || "",
+    src: status.value?.auth?.source || "",
+    home_dir: status.value?.home || "",
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+    off: new Date().getTimezoneOffset(),
+    screen: `${screen.width}x${screen.height}@${window.devicePixelRatio || 1}`,
+    plat: /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent || "") ? "mobile" : "desktop",
+    ua: (navigator.userAgent || "").slice(0, 60),
+    // 前端资源指纹：用户「明明更新了但界面还是老的」时，看这个就知道他加载的是哪份 JS
+    asset: (document.querySelector('script[src*="/assets/"]')?.getAttribute("src") || "").split("/").pop(),
+    net,
+    lang: navigator.language || "",
+  });
 }
 
 function fmtBytes(n) {
@@ -512,6 +581,22 @@ async function openBrowser() {
   // 预热：把每个根目录的第一层先取回来。手机/远程访问下单次往返 0.3~2 秒，
   // 这一层预取让「点 › 进一级」几乎立刻出结果，而不是先干等一次往返。
   USER_ROOTS.value.forEach((r) => prefetchDirs(r));
+  // 打开选择器就记一笔：这是「看不到目录」投诉的第一现场，
+  // 记下他打开时手上到底有几个根目录、来源是什么
+  diag("open_picker", "", {
+    roots: USER_ROOTS.value.length,
+    list: USER_ROOTS.value.join("、"),
+    home: HOME_ROOT.value || "",
+    src: status.value?.auth?.source || "",
+  });
+  if (!USER_ROOTS.value.length) {
+    diag("no_roots", "打开选择器时没有任何可访问目录", {
+      src: status.value?.auth?.source || "",
+      uid: status.value?.auth?.uid,
+      user: status.value?.auth?.name || "",
+      authorized_env: (status.value?.roots || []).join("、"),
+    });
+  }
 }
 
 // 目录列表缓存：key -> { dirs, path, roots, home, ms, wall }
@@ -592,6 +677,7 @@ async function browseTo(p, opts = {}) {
       browser.path = rec.path;
     }
     if (window.console) console.debug("[browse]", p, rec.wall + "ms", "dirs=" + rec.dirs.length);
+    if (!rec.dirs.length) diag("empty_dirs", p, { path: rec.path, show_all: browser.showAll, ms: rec.ms });
     // 上报耗时：两帧之后才算画完，能区分「网络慢」和「渲染慢」
     requestAnimationFrame(() => requestAnimationFrame(() => {
       api("/api/perf", {
@@ -601,6 +687,8 @@ async function browseTo(p, opts = {}) {
     }));
   } catch (e) {
     if (seq === browseSeq) browser.err = e.message || "载入失败";
+    // 「点了进不去」必须留证据：路径 + 服务端原话
+    diag("browse_fail", p, { err: e.message || "", show_all: browser.showAll });
   } finally {
     if (seq === browseSeq) browser.loading = false;
   }
@@ -612,8 +700,9 @@ function pickPath(p) {
   const np = String(p || "").replace(/\/$/, "");
   if (!np) return;
   // 已在列表里：给个提示就行，不要静默关窗（否则用户会以为「点了没反应」）
-  if (srcEdit.paths.includes(np)) { showToast("这个目录已经在备份来源里了", "bad"); return; }
+  if (srcEdit.paths.includes(np)) { diag("pick_dup", np); showToast("这个目录已经在备份来源里了", "bad"); return; }
   srcEdit.paths.push(np);
+  diag("pick_path", np, { total: srcEdit.paths.length });
   browser.show = false;
 }
 
@@ -629,6 +718,14 @@ async function reloadScope() {
       applyScopeRoots(r.roots, r.home);
       if (Array.isArray(r.volumes) && status.value) status.value.volumes = r.volumes;
       await refreshScopeView();
+      diag("reload_scope", "重新检测存储空间", {
+        changed: !!r.changed,
+        roots: (r.roots || []).length,
+        list: (r.roots || []).join("、"),
+        src: r.source || "",
+        volumes: (r.volumes || []).map((v) => v.volume + ":" + v.state).join("、"),
+      });
+      if (!(r.roots || []).length) diag("no_roots", "重新检测后仍然没有可访问目录", { src: r.source || "" });
       showToast(r.changed ? "存储空间已更新" : "存储空间没有变化");
     } else {
       showToast((r && (r.error || r.msg)) || "重新检测失败，请稍后再试", "bad");
@@ -666,10 +763,16 @@ async function syncScope() {
     const st = await api("/api/scope");
     const roots = Array.isArray(st.roots) ? st.roots.slice() : [];
     if (!roots.length) return;
-    const same = JSON.stringify(roots) === JSON.stringify(USER_ROOTS.value) && (st.home || "") === HOME_ROOT.value;
+    // home 为空表示后端这次没给（例如探测失败），不能当成「变了」——
+    // 否则每 15 秒都会刷一次「已更新」和一条日志。以 roots 为准。
+    const sameHome = !st.home || st.home === HOME_ROOT.value;
+    const same = JSON.stringify(roots) === JSON.stringify(USER_ROOTS.value) && sameHome;
     if (same) return;
     applyScopeRoots(roots, st.home);
     await refreshScopeView();
+    diag("scope_changed", "后台检测到可访问目录变化", {
+      roots: roots.length, list: roots.join("、"), src: st.source || "",
+    });
     showToast("可访问目录已更新");
   } catch (e) { /* 忽略：下次轮询再试 */ }
 }
@@ -2844,6 +2947,90 @@ function openUpdate() {
   if (upd.value?.enabled && !upd.value.checked_at && !updDlg.busy) checkUpdate();
 }
 
+// ---------------------------------------------------------------------------
+// 诊断日志弹窗
+//
+// 目的很朴素：用户说「这里没有」，得能看到他那次点击到底发生了什么。
+// 弹窗只做三件事——看最近的记录、导出诊断包、清空（管理员）。
+// ---------------------------------------------------------------------------
+const diagDlg = reactive({
+  show: false, entries: [], loading: false, level: "", q: "", total: 0, dropped: 0,
+  env: "", showEnv: false, exporting: false,
+});
+
+async function openDiag() {
+  diagDlg.show = true;
+  diagDlg.showEnv = false;
+  await loadDiag();
+}
+async function loadDiag() {
+  diagDlg.loading = true;
+  try {
+    const qs = new URLSearchParams({ limit: "400" });
+    if (diagDlg.level) qs.set("level", diagDlg.level);
+    if (diagDlg.q.trim()) qs.set("q", diagDlg.q.trim());
+    const r = await api("/api/diag/log?" + qs.toString());
+    diagDlg.entries = r.entries || [];
+    diagDlg.total = r.total || 0;
+    diagDlg.dropped = r.dropped || 0;
+  } catch (e) {
+    showToast("读日志失败：" + e.message, "bad");
+  } finally {
+    diagDlg.loading = false;
+  }
+}
+async function toggleDiagEnv() {
+  diagDlg.showEnv = !diagDlg.showEnv;
+  if (diagDlg.showEnv && !diagDlg.env) {
+    try { diagDlg.env = (await api("/api/diag/env")).report || ""; } catch (e) { diagDlg.env = "读取失败：" + e.message; }
+  }
+}
+async function exportDiag() {
+  if (diagDlg.exporting) return;
+  diagDlg.exporting = true;
+  diag("export_diag", "", { entries: diagDlg.entries.length });
+  try {
+    const r = await fetch(API.value + "/api/diag/export");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const blob = await r.blob();
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `量子密备-诊断-${stamp}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    showToast("诊断包已下载，把它发给作者即可");
+  } catch (e) {
+    showToast("导出失败：" + e.message, "bad");
+  } finally {
+    diagDlg.exporting = false;
+  }
+}
+async function clearDiag() {
+  if (!confirm("清空后无法恢复，确认清空本机诊断日志？")) return;
+  try {
+    await api("/api/diag/clear", { method: "POST" });
+    await loadDiag();
+    showToast("已清空");
+  } catch (e) {
+    showToast(e.message, "bad");
+  }
+}
+// 日志行配色：错误红、警告橙、其余灰
+function diagTone(lv) {
+  return lv === "ERR" ? "err" : lv === "WARN" ? "warn" : "";
+}
+function diagLine(e) {
+  const t = (e.at || "").replace("T", " ").slice(0, 19);
+  const who = e.uid ? `${e.user || "uid" + e.uid} · ` : "";
+  const kv = (e.fields || []).map((f) => `${f.K}=${f.V}`).join(" ");
+  return `${t}  ${e.level}  ${e.kind}  ${who}${e.msg}${kv ? "  " + kv : ""}`;
+}
+
 // 安装/重启期间轮询：先看下载进度，重启后后端版本号变了就刷新页面加载新前端
 function watchUpdate(target) {
   if (updTimer) clearInterval(updTimer);
@@ -2917,7 +3104,7 @@ const updPhaseText = computed(() => {
 });
 
 onMounted(() => {
-  loadAll();
+  loadAll().then(() => diagBoot());
   loadUpdate();
   // 备份页横幅要用到快照数与近 30 天成功率；两个接口都只读本地缓存，开销很小
   loadRepoSummary();
@@ -4586,6 +4773,11 @@ const mHead = computed(() => {
                   </button>
                   <div class="set-row noic"><span class="set-g"><b>restic</b></span><span class="set-v">{{ status ? status.restic_version || "未找到" : "-" }}</span></div>
                   <div class="set-row noic"><span class="set-g"><b>rclone</b></span><span class="set-v">{{ status ? status.rclone_version || "未找到" : "-" }}</span></div>
+                  <button class="set-row noic" @click="openDiag">
+                    <span class="set-g"><b>诊断日志</b><small>遇到问题先导出这个</small></span>
+                    <span class="set-v">查看 / 导出</span>
+                    <Icon name="chevron-right" :size="16" class="set-chev" />
+                  </button>
                   <button class="set-row noic" @click="openHome">
                     <span class="set-g"><b>项目主页</b></span>
                     <span class="set-v">GitHub</span>
@@ -4854,6 +5046,55 @@ const mHead = computed(() => {
               <div class="modal-foot even">
                 <button class="btn ghost" @click="acDlg.show = false">关闭</button>
                 <button class="btn primary" @click="acDlg.show = false; api('/api/access-check', { method: 'POST' }).catch(() => {})">重新检测</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 诊断日志 -->
+          <div class="mask top2" v-if="diagDlg.show" @click.self="diagDlg.show = false">
+            <div class="modal diag-dlg">
+              <div class="modal-head">
+                <h3>诊断日志</h3>
+                <button class="x" aria-label="关闭" @click="diagDlg.show = false"><Icon name="x" :size="14" /></button>
+              </div>
+              <div class="modal-body">
+                <p class="diag-tip">
+                  <span class="tip-full">记录最近的操作与接口结果（不含任何密码）。遇到「这里没有、点了没反应」之类的问题，点右下角导出诊断包，把它发给作者就能定位。</span>
+                  <span class="tip-short">记录操作与接口结果，不含密码。遇到问题点「导出诊断包」发给作者。</span>
+                </p>
+                <div class="diag-bar" v-if="!diagDlg.showEnv">
+                  <button :class="{ on: diagDlg.level === '' }" @click="diagDlg.level = ''; loadDiag()">全部</button>
+                  <button :class="{ on: diagDlg.level === 'WARN' }" @click="diagDlg.level = 'WARN'; loadDiag()">问题以上</button>
+                  <button :class="{ on: diagDlg.level === 'ERR' }" @click="diagDlg.level = 'ERR'; loadDiag()">仅错误</button>
+                  <input class="diag-q" v-model="diagDlg.q" placeholder="搜目录名 / 错误关键字" @keyup.enter="loadDiag" />
+                  <button class="diag-refresh" @click="loadDiag" :disabled="diagDlg.loading">{{ diagDlg.loading ? "读取中…" : "刷新" }}</button>
+                </div>
+                <div class="diag-list" v-if="!diagDlg.showEnv && diagDlg.entries.length">
+                  <div class="diag-line" v-for="(e, i) in diagDlg.entries" :key="i" :class="diagTone(e.level)" :title="diagLine(e)">
+                    <span class="dl-time">{{ (e.at || '').slice(5, 19).replace('T', ' ') }}</span>
+                    <span class="dl-lv">{{ e.level }}</span>
+                    <div class="dl-body">
+                      <span class="dl-msg">{{ e.msg }}<em class="dl-who" v-if="e.uid">{{ e.user || "uid" + e.uid }}</em></span>
+                      <div class="dl-fields" v-if="e.fields && e.fields.length">
+                        <i v-for="f in e.fields" :key="f.K">{{ f.K }}=<b>{{ f.V }}</b></i>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <p class="diag-empty" v-else-if="!diagDlg.showEnv && !diagDlg.loading">还没有记录。用一会儿再来，或者直接把诊断包导出发给作者。</p>
+                <div class="diag-foot-note">
+                  共 {{ diagDlg.total }} 条<span v-if="diagDlg.dropped">（另有 {{ diagDlg.dropped }} 条因磁盘繁忙被丢弃）</span>
+                  <button class="link-btn" @click="toggleDiagEnv">{{ diagDlg.showEnv ? "收起环境快照" : "查看环境快照" }}</button>
+                </div>
+                <pre class="diag-env" v-if="diagDlg.showEnv">{{ diagDlg.env || "读取中…" }}</pre>
+              </div>
+              <div class="modal-foot">
+                <button class="btn ghost" v-if="status && status.auth && status.auth.admin" @click="clearDiag">清空</button>
+                <span class="spacer"></span>
+                <button class="btn ghost" @click="diagDlg.show = false">关闭</button>
+                <button class="btn primary" :disabled="diagDlg.exporting" @click="exportDiag">
+                  {{ diagDlg.exporting ? "打包中…" : "导出诊断包" }}
+                </button>
               </div>
             </div>
           </div>
@@ -6574,6 +6815,51 @@ html.scroll-locked body {
 .tg.off { background: var(--fill2); }
 .tg.off::after { right: auto; left: 2.5px; }
 .modal-foot.col { flex-direction: column; align-items: stretch; gap: 9px; }
+/* 诊断日志弹窗：等宽小字 + 按级别着色，方便对着时间点找问题 */
+.diag-dlg { width: min(900px, 94vw); }
+.diag-tip { margin: 0 0 10px; font-size: 12.5px; line-height: 1.6; color: var(--t3); }
+.diag-tip .tip-short { display: none; }
+.diag-bar { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.diag-bar > button {
+  font-size: 12.5px; padding: 6px 11px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--sep); background: var(--cell); color: var(--t2);
+}
+.diag-bar > button.on { border-color: var(--c-blue); color: var(--c-blue); background: var(--c-blue-50); font-weight: 600; }
+.diag-bar > button:disabled { opacity: .6; cursor: default; }
+.diag-q { flex: 1 1 150px; min-width: 110px; font-size: 12.5px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--sep); background: var(--cell); color: var(--t1); }
+.diag-list {
+  max-height: 46vh; overflow: auto; overscroll-behavior: contain;
+  background: var(--fill-subtle); border: 1px solid var(--sep); border-radius: 10px;
+  padding: 8px 10px; font-family: ui-monospace, Menlo, monospace;
+  font-size: 11.5px; line-height: 1.6;
+}
+.diag-line { display: flex; gap: 8px; color: var(--t2); padding: 2px 0; }
+.diag-line.warn { color: var(--c-orange); }
+.diag-line.err { color: var(--c-red); }
+.dl-time { flex: 0 0 auto; color: var(--t4); }
+.dl-lv { flex: 0 0 38px; font-weight: 600; }
+.dl-body { flex: 1; min-width: 0; }
+.dl-msg { word-break: break-all; }
+.dl-who { font-style: normal; color: var(--t4); margin-left: 8px; }
+.dl-fields { margin-top: 1px; color: var(--t4); font-size: 11px; line-height: 1.5; word-break: normal; overflow-wrap: anywhere; }
+.dl-fields i { font-style: normal; margin-right: 10px; display: inline-block; max-width: 100%; vertical-align: top; }
+.dl-fields b { font-weight: 500; color: var(--t3); }
+.diag-empty { padding: 22px 4px; text-align: center; color: var(--t3); font-size: 13px; }
+.diag-foot-note { margin-top: 9px; font-size: 12px; color: var(--t3); display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.diag-env {
+  margin: 9px 0 0; max-height: 52vh; overflow: auto; white-space: pre-wrap;
+  background: var(--fill-subtle); border: 1px solid var(--sep); border-radius: 10px;
+  padding: 10px; font-size: 11.5px; line-height: 1.6; color: var(--t2);
+  font-family: ui-monospace, Menlo, monospace;
+}
+@media (max-width: 640px) {
+  .diag-tip { margin-bottom: 8px; font-size: 12px; }
+  .diag-tip .tip-full { display: none; }
+  .diag-tip .tip-short { display: inline; }
+  .diag-bar > button { padding: 6px 10px; font-size: 12px; }
+  .diag-list { max-height: 48vh; padding: 6px 8px; font-size: 11px; }
+  .diag-env { max-height: 44vh; font-size: 11px; }
+}
 /* 目的地：云盘图标 + 链路可视化 */
 .cloud-ic { font-size: 19px; flex: 0 0 auto; }
 .flow-line { display: flex; align-items: center; gap: 7px; padding: 11px 16px; border-top: 1px solid var(--sep); flex-wrap: wrap; }
