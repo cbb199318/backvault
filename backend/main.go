@@ -182,7 +182,11 @@ func envAuthorizedPaths() []string {
 // 不需要重启应用。
 // ------------------------------------------------------------------
 
-// authorizedPaths 当前生效的授权目录 = 平台启动时注入的环境变量快照。
+// authorizedPaths 平台注入的授权目录（TRIM_DATA_ACCESSIBLE_PATHS 的快照）。
+//
+// ⚠️ 这是**启动时**的快照，运行期间在应用中心增删授权不会更新它：要么重启应用，
+// 要么靠 newScope ④ 的 readableSubdirs() 试读补上（ACL 是即时生效的）。
+// 所以这里只当"已知项"，不要当授权全集。
 func authorizedPaths() []string { return envAuthorizedPaths() }
 
 // appName 当前应用名，由平台注入（TRIM_APPNAME），缺省用包名
@@ -355,6 +359,10 @@ func invalidateVolumes() {
 	volCache = map[int]volCacheEntry{}
 	volLogged = map[int]bool{}
 	volMu.Unlock()
+
+	subdirMu.Lock()
+	subdirCache = map[int]subdirEntry{}
+	subdirMu.Unlock()
 }
 
 func formatVolumes(items []volumeProbe) string {
@@ -422,6 +430,70 @@ func homeDirsFor(uid int) []string {
 	return out
 }
 
+// ── 可读子目录：快照为空时的替代清单 ─────────────────────────────────────
+//
+// 平台会把授权目录注入 TRIM_DATA_ACCESSIBLE_PATHS，但那是**启动时的快照**：
+// 运行期间在应用中心勾了新目录，进程环境变量不会跟着变（实测 12-11 14:04 授权、
+// 进程 12-10 10:23 启动 → 变量为空，重启后才有值）。
+//
+// 这里换一个更新鲜的判据：**家目录里真能列出内容的子目录，就是已经授权给应用的目录**。
+// 授权落到 trimacl ACE 是即时的，比 env 快照新，所以授权完不用重启也能列出来。
+// 只在 env 快照为空时使用——env 有值时以平台清单为准，否则会把历史上残留过
+// ACE 的目录（docker、软件……）一并列出来，选择器会变得很吵。
+//
+// 只在 ReadDir 成功（家目录本身可读）时才有结果；家目录都进不去就返回空。
+type subdirEntry struct {
+	at    time.Time
+	items []string
+}
+
+var (
+	subdirMu    sync.Mutex
+	subdirCache = map[int]subdirEntry{}
+)
+
+const subdirCacheTTL = 30 * time.Second
+
+// readableSubdirs 用「能否列出内容」判定家目录下可访问的子目录。
+// 隐藏目录与普通文件跳开；按路径排序保证界面顺序稳定。
+func readableSubdirs(uid int, home []string) []string {
+	if uid <= 0 || len(home) == 0 {
+		return nil
+	}
+	subdirMu.Lock()
+	if e, ok := subdirCache[uid]; ok && time.Since(e.at) < subdirCacheTTL {
+		items := e.items
+		subdirMu.Unlock()
+		return items
+	}
+	subdirMu.Unlock()
+
+	var out []string
+	for _, h := range home {
+		entries, err := os.ReadDir(h)
+		if err != nil {
+			continue // 家目录本身不可读：不给半截清单，交回上层原样展示
+		}
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			p := filepath.Join(h, e.Name())
+			if dirReadable(p) {
+				out = append(out, p)
+			}
+		}
+	}
+	if len(out) > 1 {
+		sort.Strings(out)
+	}
+
+	subdirMu.Lock()
+	subdirCache[uid] = subdirEntry{at: time.Now(), items: out}
+	subdirMu.Unlock()
+	return out
+}
+
 // accessScope 本次请求可访问的范围
 type accessScope struct {
 	Roots      []string // 已解析符号链接，用于前缀比较
@@ -472,10 +544,23 @@ func newScope(r *http.Request) accessScope {
 		}
 	}
 
-	// ③ 授权目录只保留「属于自己的」，非空则收窄
-	if inter := ownAuthorized(home, sc.Authorized); len(inter) > 0 {
+	// ③ 平台授权目录。注意这是**启动时**的快照：运行期间在应用中心新加的授权
+	//    不会出现在这里（进程环境变量不会热更新），重启应用才会刷新。
+	inter := ownAuthorized(home, sc.Authorized)
+	if len(inter) > 0 {
 		sc.Display = inter
 		sc.Source = "authorized"
+		return sc.finish()
+	}
+
+	// ④ 快照为空（授权后还没重启应用）：退而用「家目录里真能进去的子目录」当清单。
+	//    授权在点下去的那一刻就已经落到文件系统（trimacl ACE），比 env 快照新，
+	//    所以这里能立刻列出刚授权的目录；否则界面只剩一个进不去的「我的文件」，
+	//    看起来就是"授权了却选不到"。
+	//    家目录本身不可读时返回空，退回下面那条老路（展示家目录，由界面提示去授权）。
+	if subs := readableSubdirs(sc.ID.UID, home); len(subs) > 0 {
+		sc.Display = subs
+		sc.Source = "probe"
 		return sc.finish()
 	}
 
@@ -1087,6 +1172,55 @@ func initFailHint(logPath string) string {
 	return "exit status 1"
 }
 
+// cloudAuthHint：把 restic/rclone 的原始报错翻译成用户能动手的结论。
+//
+// 只覆盖「云盘登录态失效」这一类——它最容易被害羞的 "exit status 1" 掩盖：
+// OpenList 里 115 / 天翼的 cookie 被踢掉之后，WebDAV 一律回 500，
+// restic 只会说 "unable to open repository"，用户看到的却是「备份失败」四个字。
+// 115 被同账号网页端登录挤下线时，日志里会带 990001 / 「登录超时」/ repeat login。
+func cloudAuthHint(logText string) string {
+	switch {
+	case strings.Contains(logText, "登录超时") ||
+		strings.Contains(logText, "user not login") ||
+		strings.Contains(logText, "repeat login") ||
+		strings.Contains(logText, "990001") ||
+		strings.Contains(logText, "40101033"):
+		return "云端网盘登录已失效（115 提示「登录超时/重复登录」）：到 OpenList 后台重新登录该网盘，再重试"
+	case strings.Contains(logText, "Failed to create file system") && strings.Contains(logText, "500"):
+		return "云端网盘接口返回 500，通常是授权失效：到 OpenList 后台重新登录该网盘，再重试"
+	case strings.Contains(logText, "Failed to create file system") && strings.Contains(logText, "no such host"):
+		return "解析不到云端地址：检查网络与 OpenList 是否在运行"
+	}
+	return ""
+}
+
+// latestTaskLog：某个任务最新一份日志的尾部（失败时用它判断真实根因）
+func latestTaskLog(taskID string) string {
+	dir := filepath.Join(logDir(), taskID)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	data, err := os.ReadFile(filepath.Join(dir, names[len(names)-1]))
+	if err != nil {
+		return ""
+	}
+	if len(data) > 32*1024 {
+		data = data[len(data)-32*1024:]
+	}
+	return string(data)
+}
+
 // cloudDirNotFound：判断 init 失败是否属于「云端目录不存在（404）」。
 // 特征：日志里出现 404 Not Found（rclone 写入目标路径不存在）。
 func cloudDirNotFound(s string) bool {
@@ -1532,6 +1666,10 @@ func runTask(t *Task) error {
 	case res.Err != nil && !res.partialOK():
 		lt.LastStatus = "failed"
 		lt.LastMessage = res.Err.Error()
+		// exit status 1 本身没有信息量：从日志里认出「云盘登录失效」这类可操作的根因
+		if h := cloudAuthHint(latestTaskLog(t.ID)); h != "" {
+			lt.LastMessage = h
+		}
 	default:
 		// success 与 partial 共用同一套记账：快照已经生成，统计/保留策略都要照常走
 		snapSum := fmt.Sprintf("新增快照 %s：%d 个文件 / %s", shortID(res.SnapshotID), res.Files, humanBytes(res.Bytes))
@@ -3091,9 +3229,20 @@ func taskLogSummaryHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, parseLogSummary(data, runningNow, ft))
 }
 
+// browseDir：目录选择器里的一行
+type browseDir struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"` // -1 = 未统计（超预算），0 = 空目录，>0 = 子项数
+	Mtime int64  `json:"mtime"`
+	// 云盘挂载点（FUSE）：能当备份来源，不能当仓库目标
+	ReadOnly bool   `json:"ro,omitempty"`
+	FS       string `json:"fs,omitempty"`
+}
+
 // browseHandler：浏览 NAS 目录（路径选择器用）
 // 用户视角：默认根为 /vol1/1000（当前用户主目录），隐藏系统目录与其他用户目录
 func browseHandler(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		return
@@ -3101,6 +3250,12 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path    string `json:"path"`
 		ShowAll bool   `json:"show_all"` // 显示系统/其他用户目录
+		// Count 是否顺带统计每个子目录的子项数。
+		// 默认 false：统计要对每个子目录各做一次 readdir，遇到上万个文件的目录
+		// （相册/DJI Device、下载/2024 之类）在冷缓存下每个几百毫秒，点一次就要几秒。
+		// 目录选择器只需要「有没有下一级」来判断是否显示 ›，用 count=-1（未知）
+		// 一律显示、点进去为空时界面自然显示「没有子目录」，不需要预统计。
+		Count bool `json:"count"`
 	}
 	_ = readBody(r, &req)
 	sc := newScope(r)
@@ -3128,16 +3283,8 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"path": req.Path, "dirs": []any{}, "user_root": root, "roots": sc.Display, "home": sc.Home, "error": msg})
 		return
 	}
-	type dirInfo struct {
-		Name  string `json:"name"`
-		Count int    `json:"count"`
-		Mtime int64  `json:"mtime"`
-		// 云盘挂载点（FUSE）：能当备份来源，不能当仓库目标
-		ReadOnly bool   `json:"ro,omitempty"`
-		FS       string `json:"fs,omitempty"`
-	}
 	mounts := readMounts()
-	var dirs []dirInfo
+	var dirs []browseDir
 	for _, e := range entries {
 		name := e.Name()
 		if !e.IsDir() {
@@ -3157,8 +3304,9 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 		if hidden && !req.ShowAll {
 			continue
 		}
-		info := dirInfo{Name: name, Count: -1}
-		if fi, err := e.Info(); err == nil {
+		info := browseDir{Name: name, Count: -1}
+		// 修改时间取自同一个 readdir 的 dirent，不额外扫子目录内容
+		if fi, ierr := e.Info(); ierr == nil {
 			info.Mtime = fi.ModTime().Unix()
 		}
 		// 云盘挂载点标注出来：界面要提示「只能当来源」，也避免用户把它选成仓库目录
@@ -3166,13 +3314,67 @@ func browseHandler(w http.ResponseWriter, r *http.Request) {
 			info.ReadOnly = true
 			info.FS = ft
 		}
-		if sub, err := os.ReadDir(filepath.Join(req.Path, name)); err == nil {
-			info.Count = len(sub)
-		}
 		dirs = append(dirs, info)
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
-	writeJSON(w, 200, map[string]any{"path": req.Path, "dirs": dirs, "user_root": root, "roots": sc.Display, "home": sc.Home})
+	// 只有明确要统计时才去读子目录内容：这一步是「点进目录要等几秒」的唯一来源
+	if req.Count {
+		fillDirMeta(req.Path, dirs, browseMetaBudget)
+	}
+	writeJSON(w, 200, map[string]any{"path": req.Path, "dirs": dirs, "user_root": root, "roots": sc.Display, "home": sc.Home, "ms": time.Since(started).Milliseconds()})
+	if d := time.Since(started); d > 30*time.Millisecond {
+		log.Printf("[browse] %s 耗时 %v（%d 个子目录 count=%v）", req.Path, d.Round(time.Millisecond), len(dirs), req.Count)
+	}
+}
+
+// browseMetaBudget：一次浏览里给「补充元信息」的总预算。
+//
+// mtime 与子项数都只是展示用的：mtime 显示时间，count 决定右侧 › 要不要出现。
+// 但它们各自对每个子目录都要一次 lstat / readdir——大目录（下载 里那些上万文件的
+// 文件夹）在冷缓存下每次几百毫秒，串行做会把「点一下进目录」拖到几秒。
+// 这里并发跑（限 8 路）并给总预算，超时的条目留空：mtime=0 不显示时间，
+// count=-1 表示「未知」，界面按「可展开」处理，用户照样点得进去。
+const browseMetaBudget = 200 * time.Millisecond
+
+type dirMeta struct {
+	i     int
+	mtime int64
+	count int
+}
+
+func fillDirMeta(root string, dirs []browseDir, budget time.Duration) {
+	if len(dirs) == 0 {
+		return
+	}
+	ch := make(chan dirMeta, len(dirs))
+	// 限 8 路：别把一块机械盘/网络盘打成随机读
+	sem := make(chan struct{}, 8)
+	for i := range dirs {
+		go func(i int) {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			p := filepath.Join(root, dirs[i].Name)
+			out := dirMeta{i: i, count: -1}
+			if fi, err := os.Lstat(p); err == nil {
+				out.mtime = fi.ModTime().Unix()
+			}
+			if sub, err := os.ReadDir(p); err == nil {
+				out.count = len(sub)
+			}
+			ch <- out
+		}(i)
+	}
+	// 超时后直接返回，未完成的结果丢弃（goroutine 仍会跑完并写入带缓冲的 ch，不会泄漏）
+	deadline := time.After(budget)
+	for pending := len(dirs); pending > 0; pending-- {
+		select {
+		case r := <-ch:
+			dirs[r.i].Mtime = r.mtime
+			dirs[r.i].Count = r.count
+		case <-deadline:
+			return
+		}
+	}
 }
 
 // browseCloudHandler：浏览云盘目录（仓库「云端目录」选择用），rclone lsf 单层目录
@@ -5131,6 +5333,22 @@ func registerRoutes(mux *http.ServeMux, base string) {
 	})
 	mux.HandleFunc(base+"/api/history", historyHandler)
 	mux.HandleFunc(base+"/api/access-check", accessCheckHandler) // 备份用户可读性自检
+	// 前端上报自己也测到的耗时：排查「点一下要等好几秒」时，能一眼分清是
+	// 服务端慢（server_ms 大）还是浏览器/网络慢（server_ms 小、total_ms 大）。
+	mux.HandleFunc(base+"/api/perf", func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Name     string `json:"name"`
+			Path     string `json:"path"`
+			TotalMs  int    `json:"total_ms"`  // 从点击到数据到手
+			PaintMs  int    `json:"paint_ms"`  // 到列表画出来
+			ServerMs int    `json:"server_ms"` // 服务端自报
+			Dirs     int    `json:"dirs"`
+		}
+		_ = readBody(r, &p)
+		log.Printf("[perf] %s %s total=%dms paint=%dms server=%dms dirs=%d",
+			p.Name, p.Path, p.TotalMs, p.PaintMs, p.ServerMs, p.Dirs)
+		writeJSON(w, 200, map[string]string{"ok": "1"})
+	})
 	registerSettingsRoutes(mux, base)
 	registerUpdateRoutes(mux, base)
 	mux.HandleFunc(base+"/api/restores", restoresHandler)

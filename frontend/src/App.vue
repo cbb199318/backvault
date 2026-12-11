@@ -484,7 +484,7 @@ function dispPath(p) {
 const USER_ROOT = ref("/vol1/1000");
 const USER_ROOTS = ref(["/vol1/1000"]);
 const HOME_ROOT = ref("/vol1/1000"); // 本人家目录，只用于把绝对路径显示成相对路径
-const browser = reactive({ show: false, path: "", dirs: [], loading: false, showAll: false });
+const browser = reactive({ show: false, path: "", dirs: [], loading: false, showAll: false, err: "" });
 
 function baseName(p) {
   const segs = String(p || "").split("/").filter(Boolean);
@@ -504,19 +504,106 @@ async function openBrowser() {
   // 看起来像「只看到某个子目录」，也选不到根本身。
   browser.path = "";
   browser.dirs = [];
-}
-async function browseTo(p) {
-  // 空路径 = 根目录列表（纯前端状态，不请求后端）
-  if (!p) { browser.path = ""; browser.dirs = []; return; }
-  browser.loading = true;
-  try {
-    const r = await api("/api/browse", { method: "POST", body: JSON.stringify({ path: p, show_all: browser.showAll }) });
-    browser.dirs = r.dirs || [];
-    browser.path = r.path;
-    if (r.roots && r.roots.length) USER_ROOTS.value = r.roots.slice();
-    if (r.home) HOME_ROOT.value = r.home;
-  } catch (e) { showToast(e.message, "bad"); }
   browser.loading = false;
+  browser.err = "";
+  // 每次重新打开选择器都从服务端拿一次新的，避免看到很久以前的目录
+  dirCache.clear();
+  dirInflight.clear();
+  // 预热：把每个根目录的第一层先取回来。手机/远程访问下单次往返 0.3~2 秒，
+  // 这一层预取让「点 › 进一级」几乎立刻出结果，而不是先干等一次往返。
+  USER_ROOTS.value.forEach((r) => prefetchDirs(r));
+}
+
+// 目录列表缓存：key -> { dirs, path, roots, home, ms, wall }
+// 手机在外面走公网，一次往返 0.5~2 秒；同一目录来回进出只看一次网络就够了。
+const dirCache = new Map();
+// 同一目录正在请求中：复用同一个 Promise，避免预取和点击各发一次
+const dirInflight = new Map();
+// 只有最后一次浏览能关掉 loading，防止「点了 A 又点 B，A 返回时把 B 的转圈关掉」
+let browseSeq = 0;
+
+function dirKey(p) { return (browser.showAll ? "all:" : "u:") + p; }
+
+function applyScopeMeta(r) {
+  if (r.roots && r.roots.length) USER_ROOTS.value = r.roots.slice();
+  if (r.home) HOME_ROOT.value = r.home;
+}
+
+function fetchDirs(p) {
+  const key = dirKey(p);
+  const hit = dirCache.get(key);
+  if (hit) return Promise.resolve(hit);
+  const inflight = dirInflight.get(key);
+  if (inflight) return inflight;
+  const t0 = performance.now();
+  const pr = api("/api/browse", { method: "POST", body: JSON.stringify({ path: p, show_all: browser.showAll }) })
+    .then((r) => {
+      const rec = {
+        dirs: r.dirs || [], path: r.path || p, roots: r.roots, home: r.home,
+        ms: r.ms || 0, wall: Math.round(performance.now() - t0),
+      };
+      dirCache.set(key, rec);
+      dirInflight.delete(key);
+      return rec;
+    })
+    .catch((e) => { dirInflight.delete(key); throw e; });
+  dirInflight.set(key, pr);
+  return pr;
+}
+
+function prefetchDirs(p) {
+  if (!p) return;
+  fetchDirs(p).catch(() => {});
+}
+
+// opts.force = 忽略缓存，重新问一次服务端（切换「显示系统目录」、重新检测授权时用）
+async function browseTo(p, opts = {}) {
+  // 空路径 = 根目录列表（纯前端状态，不请求后端）
+  if (!p) { browser.path = ""; browser.dirs = []; browser.loading = false; browser.err = ""; return; }
+  const force = !!(opts && opts.force);
+  const key = dirKey(p);
+  if (force) {
+    dirCache.delete(key);
+    dirInflight.delete(key);
+  }
+  if (!force) {
+    const hit = dirCache.get(key);
+    if (hit) {
+      // 命中缓存：直接出结果，一次网络都不发
+      browser.path = hit.path || p;
+      browser.dirs = hit.dirs;
+      browser.loading = false;
+      applyScopeMeta(hit);
+      return;
+    }
+  }
+  const seq = ++browseSeq;
+  browser.path = p;
+  browser.dirs = [];      // 先把上一层的列表清掉，配 loading 图标，避免「点了没反应」
+  browser.loading = true;
+  browser.err = "";
+  const t0 = performance.now();
+  try {
+    const rec = await fetchDirs(p);
+    applyScopeMeta(rec);
+    // 请求期间用户可能又点了别处：只在还停在这个目录时才覆盖
+    if (browser.path === p || browser.path === rec.path) {
+      browser.dirs = rec.dirs;
+      browser.path = rec.path;
+    }
+    if (window.console) console.debug("[browse]", p, rec.wall + "ms", "dirs=" + rec.dirs.length);
+    // 上报耗时：两帧之后才算画完，能区分「网络慢」和「渲染慢」
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      api("/api/perf", {
+        method: "POST",
+        body: JSON.stringify({ name: "browse", path: p, total_ms: rec.wall, paint_ms: Math.round(performance.now() - t0), server_ms: rec.ms, dirs: rec.dirs.length }),
+      }).catch(() => {});
+    }));
+  } catch (e) {
+    if (seq === browseSeq) browser.err = e.message || "载入失败";
+  } finally {
+    if (seq === browseSeq) browser.loading = false;
+  }
 }
 function pathFull(d) { return browser.path.replace(/\/$/, "") + "/" + d.name; }
 function pickSrc(d) { pickPath(pathFull(d)); }
@@ -524,7 +611,9 @@ function pickSrc(d) { pickPath(pathFull(d)); }
 function pickPath(p) {
   const np = String(p || "").replace(/\/$/, "");
   if (!np) return;
-  if (!srcEdit.paths.includes(np)) srcEdit.paths.push(np);
+  // 已在列表里：给个提示就行，不要静默关窗（否则用户会以为「点了没反应」）
+  if (srcEdit.paths.includes(np)) { showToast("这个目录已经在备份来源里了", "bad"); return; }
+  srcEdit.paths.push(np);
   browser.show = false;
 }
 
@@ -564,7 +653,7 @@ function applyScopeRoots(roots, home) {
 async function refreshScopeView() {
   // 停在根列表就继续停在根列表；授权目录数量变化时不要把用户「推」进某个目录
   if (browser.path) {
-    await browseTo(browser.path).catch(() => {});
+    await browseTo(browser.path, { force: true }).catch(() => {});
   } else {
     browser.dirs = [];
   }
@@ -2553,10 +2642,16 @@ const accessWarn = computed(() => {
   }
   return null;
 });
+// 点「查看」弹窗列出清单，而不是用红色 toast —— 红色提示条会被当成「报错」，
+// 而且 3 秒就消失，用户根本来不及看清路径。
+const acDlg = reactive({ show: false, items: [], scanned: 0, total: 0 });
 function openAccessCheck() {
   const ac = (status.value && status.value.access_check) || {};
-  const names = (ac.samples || []).slice(0, 3).map((p) => String(p).split("/").filter(Boolean).pop());
-  showToast(names.length ? "读不了的文件示例：" + names.join("、") : "没有发现权限问题", "bad");
+  const items = (ac.samples || []).map((p) => String(p));
+  acDlg.items = items;
+  acDlg.scanned = Number(ac.scanned || 0);
+  acDlg.total = Number(ac.unreadable || items.length);
+  acDlg.show = true;
   // 顺手触发一次重扫，12 小时内只跑一次的是启动自检，这里手动刷新不受限制
   api("/api/access-check", { method: "POST" }).catch(() => {});
 }
@@ -4452,7 +4547,7 @@ const mHead = computed(() => {
                     </div>
                   </div>
                   <div class="set-foot">
-                    上面这些位置上的目录暂时备份不了。授权类问题到「应用中心 → 量子密备 → 授权目录」勾选对应目录，改完点下面按钮重新检测即可，不用重启应用。
+                    上面这些位置上的目录暂时备份不了。授权类问题到「应用中心 → 量子密备 → 授权目录」勾选对应目录，改完需要重启应用才生效。
                     <button class="btn ghost block" :disabled="reloading" @click="reloadScope">
                       {{ reloading ? "正在检测…" : "重新检测存储空间" }}
                     </button>
@@ -4739,6 +4834,26 @@ const mHead = computed(() => {
                 <span class="spacer"></span>
                 <button class="btn ghost" :disabled="ntf.testing" @click="testNotify">{{ ntf.testing ? "发送中…" : "发送测试" }}</button>
                 <button class="btn primary" :disabled="settings.saving" @click="saveNotify">保存</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 读不了的文件清单 -->
+          <div class="mask top2" v-if="acDlg.show" @click.self="acDlg.show = false">
+            <div class="modal set-qr ac-dlg">
+              <div class="modal-head"><h3>读不了的文件</h3><button class="x" aria-label="关闭" @click="acDlg.show = false"><Icon name="x" :size="14" /></button></div>
+              <div class="modal-body">
+                <p class="ac-sum" v-if="acDlg.total > 0">共扫描 {{ acDlg.scanned.toLocaleString() }} 个文件，其中 <b>{{ acDlg.total }}</b> 个备份用户没有读取权限，这些文件不会进快照。</p>
+                <p class="ac-sum" v-else>暂时没有发现读不了的文件（已扫描 {{ acDlg.scanned.toLocaleString() }} 个）。自检在后台跑，刚改完权限的话稍等片刻再点一次「重新检测」。</p>
+                <ul class="ac-list" v-if="acDlg.items.length">
+                  <li v-for="p in acDlg.items" :key="p">{{ p }}</li>
+                </ul>
+                <p class="set-qr-alt" v-if="acDlg.total > acDlg.items.length">只列出前 {{ acDlg.items.length }} 个，其余同理。</p>
+                <p class="set-qr-alt">常见原因：文件是从别处移进来的，没有继承所在目录的权限。在「文件管理」里把该文件的权限改成全员可读，或在「应用中心 → 量子密备 → 授权目录」给所在目录授权后重启应用。</p>
+              </div>
+              <div class="modal-foot even">
+                <button class="btn ghost" @click="acDlg.show = false">关闭</button>
+                <button class="btn primary" @click="acDlg.show = false; api('/api/access-check', { method: 'POST' }).catch(() => {})">重新检测</button>
               </div>
             </div>
           </div>
@@ -5381,16 +5496,19 @@ const mHead = computed(() => {
     <div class="mask top2" v-if="browser.show">
       <div class="modal tall">
           <div class="modal-head sheet-head">
-            <h3>{{ !browser.path ? "选择目录（已授权 " + USER_ROOTS.length + " 个）" : (atScopeRoot() ? scopeRootName(browser.path) : crumbSegs().slice(-1)[0]) }}</h3>
+            <h3>
+              <i class="mini-spin hd-spin" v-if="browser.loading"></i>
+              {{ !browser.path ? "选择目录（可访问 " + USER_ROOTS.length + " 个）" : (atScopeRoot() ? scopeRootName(browser.path) : crumbSegs().slice(-1)[0]) }}
+            </h3>
             <button class="x" @click="browser.show = false">✕</button>
           </div>
           <div class="modal-body">
-            <div class="dir-list">
+            <div class="dir-list" :class="{ busy: browser.loading }">
               <!-- 已授权的根目录列表：不管授权了 1 个还是多个，都先在这里列出来 -->
               <template v-if="!browser.path">
                 <div class="frow big" v-for="r in USER_ROOTS" :key="r" :class="{ dis: srcEdit.paths.includes(r) }" @click="pickPath(r)">
                   <Icon class="fold-ic" name="folder" :size="30" />
-                  <span class="nm"><b>{{ scopeRootName(r) }}</b><span class="sub">{{ r }} · 整行点选，或点 › 进入子目录</span></span>
+                  <span class="nm"><b>{{ scopeRootName(r) }}</b><span class="sub"><em class="ro-tag" v-if="srcEdit.paths.includes(r)">已添加</em>{{ r }} · 整行点选，或点 › 进入子目录</span></span>
                   <i class="chev" @click.stop="browseTo(r)">›</i>
                 </div>
                 <div class="empty sm" v-if="!USER_ROOTS.length"><p>当前账号还没有可访问的授权目录</p></div>
@@ -5405,17 +5523,27 @@ const mHead = computed(() => {
                 <span class="nm">
                   <b>{{ d.name }}</b>
                   <span class="sub">
+                    <em class="ro-tag" v-if="srcEdit.paths.includes(pathFull(d))">已添加</em>
                     <em class="ro-tag" v-if="d.ro">云存储 · 只读</em>
                     {{ volLabel(pathFull(d)) }} {{ fmtMtime(d.mtime) }}
                   </span>
                 </span>
-                <i class="chev" v-if="d.count > 0" @click.stop="browseTo(pathFull(d))">›</i>
+                <i class="chev" v-if="d.count !== 0" @click.stop="browseTo(pathFull(d))">›</i>
+              </div>
+              <!-- 未命中缓存时先占一行转圈，让「点 › 有反应」这件事在手机上立刻可见 -->
+              <div class="frow big dir-load" v-if="browser.loading">
+                <span class="fold-ic"><i class="spin-lg"></i></span>
+                <span class="nm"><b>正在载入目录…</b></span>
               </div>
             </template>
-            <div class="empty sm" v-if="!browser.dirs.length && !browser.loading && browser.path"><p>没有子目录</p></div>
+            <div class="empty sm" v-if="browser.err">
+              <p>{{ browser.err }}</p>
+              <p class="err-retry"><button class="btn ghost" @click="browseTo(browser.path, { force: true })">重试</button></p>
+            </div>
+            <div class="empty sm" v-if="!browser.dirs.length && !browser.loading && !browser.err && browser.path"><p>没有子目录</p></div>
           </div>
           <div class="hide-sys" v-if="browser.path && atScopeRoot()">
-            <span class="tg" :class="{ off: browser.showAll }" @click="browser.showAll = !browser.showAll; browseTo(browser.path)"></span>
+            <span class="tg" :class="{ off: browser.showAll }" @click="browser.showAll = !browser.showAll; browseTo(browser.path, { force: true })"></span>
             显示系统目录（docker、@app* 等）
           </div>
         </div>
@@ -5428,7 +5556,7 @@ const mHead = computed(() => {
         <!-- 可见范围由文件系统决定，这里只是手动催一下重新探测，不用重启应用 -->
         <div class="modal-foot" v-else>
           <button class="btn ghost block" :disabled="reloading" @click="reloadScope">
-            {{ reloading ? "正在检测…" : "刚在应用中心改过授权目录？点此重新检测" }}
+            {{ reloading ? "正在检测…" : "存储空间有变动？点此重新检测" }}
           </button>
         </div>
       </div>
@@ -5922,6 +6050,14 @@ html.scroll-locked body {
   width: 7px; height: 7px; border: 1.5px solid var(--c-blue-100); border-top-color: var(--cell);
   border-radius: 50%; display: inline-block; animation: rot 0.9s linear infinite;
 }
+/* 目录选择器：标题栏的小转圈 + 列表里的加载行（手机公网往返慢时必须让用户看到反应） */
+.hd-spin { width: 8px; height: 8px; margin-right: 7px; vertical-align: 0; border-top-color: var(--c-blue); }
+.spin-lg {
+  width: 18px; height: 18px; border: 2px solid var(--c-blue-100); border-top-color: var(--c-blue);
+  border-radius: 50%; display: inline-block; animation: rot 0.8s linear infinite;
+}
+.dir-load { pointer-events: none; }
+.dir-load .nm b { color: var(--t3); font-weight: 500; }
 
 /* ==================== 还原功能 ==================== */
 .dhead-acts { display: flex; align-items: center; gap: 8px; }
@@ -6298,6 +6434,8 @@ html.scroll-locked body {
 .empty.sm { padding: 16px 0; font-size: 13px; }
 .empty-icon { font-size: 38px; margin-bottom: 8px; }
 .empty p { margin: 4px 0; }
+.empty .err-retry { margin-top: 10px; }
+.empty .err-retry .btn { display: inline-block; width: auto; padding: 6px 16px; }
 .hint { font-size: 12px; color: var(--t3); }
 
 /* ==================== 还原占位 ==================== */
@@ -6525,7 +6663,10 @@ html.scroll-locked body {
 .frow.big .nm { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .frow.big .nm b { font-size: 14px; color: var(--t1); font-weight: 600; }
 .frow.big .sub { font-size: 12px; color: var(--t3); }
-.frow.big.dis { opacity: .38; pointer-events: none; }
+/* 已加入来源的目录只做视觉弱化，不能禁用指针事件：
+   否则整行（含右侧 › ）都点不动，用户想进它的子目录会被卡死。 */
+.frow.big.dis { opacity: .42; }
+.frow.big.dis .chev { opacity: 1; }
 .fold-ic { flex: 0 0 auto; }
 .fold-ic.back {
   width: 30px; height: 30px; border-radius: 8px; background: var(--fill); color: var(--t2);
@@ -6703,6 +6844,8 @@ html.scroll-locked body {
 
 /* ==================== 路径浏览器 ==================== */
 .dir-list { max-height: 58vh; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; border: 1px solid var(--sep); border-radius: 8px; }
+/* 载入中：整块淡下去作为反馈（不要用 pointer-events:none，请求异常时会把列表锁死） */
+.dir-list.busy { opacity: .82; transition: opacity .12s; }
 .dir-item { padding: 10px 12px; border-bottom: 1px solid var(--sep); cursor: pointer; font-size: 14px; }
 .dir-item:hover { background: var(--fill); }
 .cur-path { color: var(--t2); }
@@ -8171,6 +8314,17 @@ button.set-row:active { background: var(--fill); }
 .set-qr img { width: 100%; max-width: 280px; border-radius: 16px; display: block; margin: 0 auto 12px; }
 .set-qr p { margin: 0; font-size: 13px; color: var(--t3); }
 .set-qr .set-qr-alt { margin-top: 8px; font-size: 12.5px; color: var(--t4); }
+/* 读不了的文件清单：路径可能很长，左对齐 + 可滚动，别撑破弹窗 */
+.ac-dlg { width: 460px; }
+.ac-dlg .modal-body { text-align: left; }
+.ac-dlg .ac-sum { margin-bottom: 10px; font-size: 13px; color: var(--t2); }
+.ac-dlg .ac-list {
+  max-height: 220px; overflow: auto; margin: 0 0 4px; padding: 10px 12px 10px 26px;
+  border-radius: 10px; background: var(--cell-2); font-size: 12px; line-height: 1.7;
+  color: var(--t2); word-break: break-all;
+}
+.ac-dlg .ac-list li { margin: 0; }
+.ac-dlg .set-qr-alt { text-align: left; line-height: 1.6; }
 /* 赞赏弹窗：两栏收款码，说明文字左对齐更好读 */
 .donate-qr { width: 440px; }
 .donate-qr .modal-body { text-align: left; }
