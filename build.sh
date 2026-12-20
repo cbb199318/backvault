@@ -15,7 +15,14 @@ cd "$(dirname "$0")"
 APPDIR="encbackup"
 # 默认用官方 1.3.3（带签名）；仓库里的 ../tools/fnpack 是 1.2.3，没有签名能力，
 # 用它打出来的包没有 META-INF，应用中心会直接拒装。
-FNPACK="${FNPACK:-/Volumes/WorkSSD/workspace/tools/fnpack}"
+if [ -z "${FNPACK:-}" ]; then
+  for cand in \
+    "/Volumes/WorkSSD/workspace/归档项目/tools/fnpack" \
+    "/Volumes/WorkSSD/workspace/tools/fnpack"; do
+    if [ -x "${cand}" ]; then FNPACK="${cand}"; break; fi
+  done
+fi
+FNPACK="${FNPACK:-../tools/fnpack}"
 if [ ! -x "$FNPACK" ]; then
   echo "⚠ 官方 fnpack 不可执行（$FNPACK）→ 回落 ../tools/fnpack（无签名能力，包会被拒装）" >&2
   FNPACK="../tools/fnpack"
@@ -147,16 +154,13 @@ fi
 
 echo "   → fnpack"
 OUT="encbackup-${VERSION}${SUFFIX}.fpk"
-rm -f "$OUT"
-BEFORE="$(ls ./*.fpk 2>/dev/null || true)"
+# fnpack 输出的文件名固定是 <appname>.fpk（cwd 下）。不要再去比对目录里「多了哪个 fpk」，
+# 那样会把别的旧包当成新产物挪走。先删掉同名旧输出，打完只认这一个文件。
+RAW="${APPDIR}.fpk"
+rm -f "${RAW}" "$OUT"
 "${FNPACK}" build --directory "${PKG}"
-NEW=""
-for f in ./*.fpk; do
-  [ -e "$f" ] || continue
-  case " ${BEFORE} " in *" ${f} "*) ;; *) NEW="$f" ;; esac
-done
-[ -n "$NEW" ] || { echo "fnpack 没有产出新 fpk"; exit 1; }
-mv "$NEW" "$OUT"
+[ -f "${RAW}" ] || { echo "fnpack 没有产出 ${RAW}"; exit 1; }
+mv -f "${RAW}" "$OUT"
 # 未签名 = 装不上，且应用中心只报「安装失败」不留原因。这里先拦住。
 if ! tar -tf "$OUT" 2>/dev/null | grep -q '^META-INF/'; then
   echo "✗ 包内没有 META-INF，说明没签名。检查 FNPACK 是不是官方 1.3.3（当前：${FNPACK}）" >&2
