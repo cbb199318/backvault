@@ -177,7 +177,7 @@ func TestEditRepoKeepsInited(t *testing.T) {
 	cfgMu.Lock()
 	cfg.Repos = append(cfg.Repos, Repo{
 		ID: "r-init", Name: "已初始化", URI: "rclone:wd-init:a", Cloud: "webdav",
-		Remote: "wd-init", Inited: true, Owner: 1000,
+		Remote: "wd-init", DavURL: "https://dav.example.com", DavUser: "u", Inited: true, Owner: 1000,
 	})
 	cfgMu.Unlock()
 

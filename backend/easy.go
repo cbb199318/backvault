@@ -207,6 +207,8 @@ func repoSetPasswordHandler(w http.ResponseWriter, r *http.Request) {
 func resticHumanErr(out string, err error) string {
 	s := strings.ToLower(out)
 	switch {
+	case strings.Contains(s, "repository does not exist"):
+		return "云端仓库不存在（目录被清空或路径变了）"
 	case strings.Contains(s, "wrong password"):
 		return "密码不对"
 	case strings.Contains(s, "no key found"):

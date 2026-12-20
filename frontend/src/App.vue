@@ -3152,6 +3152,45 @@ const donateList = Object.entries(donateImgs)
   })
   .sort((a, b) => donateOrder[a.kind] - donateOrder[b.kind]);
 const donate = reactive({ show: false });
+// 赞赏提示：首次备份成功后在备份页顶部挂一条可关闭的提示（桌面侧边栏另有常驻入口）。
+// 最多挂 7 天，点过 / 关过永久不再出现；状态只存浏览器本地，不上传。
+const DONATE_HINT_KEY = "bv-donate-hint";
+const DONATE_HINT_DAYS = 7;
+function loadDonateHint() {
+  try {
+    const o = JSON.parse(localStorage.getItem(DONATE_HINT_KEY) || "{}");
+    return o && typeof o === "object" ? o : {};
+  } catch (e) { return {}; }
+}
+const donateHint = reactive(loadDonateHint());
+function saveDonateHint() {
+  try { localStorage.setItem(DONATE_HINT_KEY, JSON.stringify(donateHint)); } catch (e) { /* 隐私模式下忽略 */ }
+}
+const hasBackupSuccess = computed(() =>
+  cfg.tasks.some((t) => t.last_status === "success" || (t.last_status === "" && t.last_done_at))
+);
+const showDonateHint = computed(() => {
+  if (!status.value || donateHint.dismissed || !hasBackupSuccess.value) return false;
+  // 正在备份时不插话，等这一轮跑完再说
+  if (cfg.tasks.some((t) => t.last_status === "running")) return false;
+  // 首次展示后最多挂 7 天：一直不理它也会自己消失，不会变成常驻横幅
+  if (!donateHint.first) return true;
+  return Date.now() - Number(donateHint.first) < DONATE_HINT_DAYS * 86400000;
+});
+watch(showDonateHint, (v) => {
+  if (v && !donateHint.first) {
+    donateHint.first = Date.now();
+    saveDonateHint();
+  }
+}, { immediate: true });
+function dismissDonateHint() {
+  donateHint.dismissed = 1;
+  saveDonateHint();
+}
+function openDonateFromHint() {
+  dismissDonateHint();
+  donate.show = true;
+}
 // 项目主页（GitHub）。应用运行在飞牛桌面 iframe 里，window.open 可能被拦截，
 // 兜底为复制地址，让用户自己粘到浏览器。
 const HOME_URL = "https://github.com/cbb199318/backvault";
@@ -3715,6 +3754,7 @@ const mHead = computed(() => {
       </nav>
       <div class="sb-foot" v-if="status">
         <div>量子密备 v{{ status.version || "-" }}</div>
+        <button class="sb-donate" type="button" @click="donate.show = true"><span class="sb-donate-ic" aria-hidden="true">☕</span>请作者喝杯咖啡</button>
       </div>
     </aside>
 
@@ -3780,6 +3820,17 @@ const mHead = computed(() => {
             <Icon name="alert-circle" :size="16" />
             <span>{{ accessWarn.text }}</span>
             <span class="upd-bar-go">查看<Icon name="chevron-right" :size="14" /></span>
+          </div>
+
+          <!-- 首次备份成功后的赞赏提示：只在有成功备份时出现，可关闭，最多挂 7 天 -->
+          <div class="donate-hint" v-if="showDonateHint">
+            <span class="donate-hint-ic">☕</span>
+            <div class="donate-hint-t">
+              <b>备份成功，数据已经安全了</b>
+              <small>这个应用不收费、没广告，也没有任何功能需要解锁。如果帮到你了，可以请作者喝杯咖啡——不打赏一样能一直用。</small>
+            </div>
+            <button class="btn ghost sm donate-hint-go" @click="openDonateFromHint">请作者喝杯咖啡</button>
+            <button class="donate-hint-x" aria-label="不再提示" title="不再提示" @click="dismissDonateHint">✕</button>
           </div>
 
           <!-- 任务表格（桌面） -->
@@ -5110,24 +5161,6 @@ const mHead = computed(() => {
               </div>
             </div>
           </div>
-
-          <!-- 赞赏支持 -->
-          <div class="mask top2" v-if="donate.show" @click.self="donate.show = false">
-            <div class="modal set-qr donate-qr">
-              <div class="modal-head"><h3>赞赏支持</h3><button class="x" aria-label="关闭" @click="donate.show = false"><Icon name="x" :size="14" /></button></div>
-              <div class="modal-body">
-                <p class="donate-tip">这个应用是自己业余时间写的，不收费、没有广告，也没有任何功能需要解锁。如果它帮你保住了数据、省下了折腾的时间，可以扫下面的码请我喝杯咖啡——完全自愿，不打赏一样能一直用。</p>
-                <div class="donate-grid" v-if="donateList.length">
-                  <div class="donate-item" v-for="d in donateList" :key="d.url">
-                    <img :src="d.url" :alt="d.label + '收款码'" />
-                    <span>{{ d.label }}</span>
-                  </div>
-                </div>
-                <p class="set-qr-alt" v-else>收款码还没放进来</p>
-                <p class="set-qr-alt">谢谢每一个愿意提 Issue、帮忙测试的人</p>
-              </div>
-            </div>
-          </div>
         </template>
       </main>
     </div>
@@ -5888,6 +5921,24 @@ const mHead = computed(() => {
     <button class="fab" v-if="nav === 'tasks'" aria-label="新建" @click.stop="openWizard(null)">
       <Icon name="plus" :size="26" />
     </button>
+
+    <!-- 赞赏支持（根级弹窗：侧边栏 / 设置 / 备份页提示条都能打开，不依赖当前在哪个 Tab） -->
+    <div class="mask top2" v-if="donate.show" @click.self="donate.show = false">
+      <div class="modal set-qr donate-qr">
+        <div class="modal-head"><h3>赞赏支持</h3><button class="x" aria-label="关闭" @click="donate.show = false"><Icon name="x" :size="14" /></button></div>
+        <div class="modal-body">
+          <p class="donate-tip">这个应用是自己业余时间写的，不收费、没有广告，也没有任何功能需要解锁。如果它帮你保住了数据、省下了折腾的时间，可以扫下面的码请我喝杯咖啡——完全自愿，不打赏一样能一直用。</p>
+          <div class="donate-grid" v-if="donateList.length">
+            <div class="donate-item" v-for="d in donateList" :key="d.url">
+              <img :src="d.url" :alt="d.label + '收款码'" />
+              <span>{{ d.label }}</span>
+            </div>
+          </div>
+          <p class="set-qr-alt" v-else>收款码还没放进来</p>
+          <p class="set-qr-alt">谢谢每一个愿意提 Issue、帮忙测试的人</p>
+        </div>
+      </div>
+    </div>
 
     <!-- 删除任务确认 -->
     <div class="mask top2" v-if="delDlg.show" @click.self="!delDlg.busy && (delDlg.show = false)">
@@ -8311,6 +8362,34 @@ html.scroll-locked body {
 .sb-item.on { background: var(--sel); color: var(--t1); font-weight: 600; }
 .sb-item.on .sb-cnt { color: var(--t3); }
 .sb-foot { color: var(--t3); }
+/* 侧边栏底部赞赏入口：软色块按钮，常驻可见不抢眼 */
+.sb-donate {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  width: 100%; margin: 8px 0 0; padding: 9px 10px;
+  border: none; border-radius: var(--r-ctl);
+  background: var(--c-blue-50); color: var(--c-blue);
+  font-family: inherit; font-size: 13px; font-weight: 600; line-height: 1.2;
+  cursor: pointer; transition: background .15s ease, transform .1s ease;
+}
+.sb-donate:hover { background: var(--c-blue-100); opacity: 1; }
+.sb-donate:active { transform: scale(.98); }
+.sb-donate-ic { font-size: 14px; line-height: 1; }
+
+/* 首次备份成功后的赞赏提示条 */
+.donate-hint {
+  display: flex; align-items: center; gap: 12px; margin: 0 0 14px; padding: 11px 14px;
+  background: var(--cell); border-radius: var(--r-group);
+}
+.donate-hint-ic { font-size: 20px; line-height: 1; flex-shrink: 0; }
+.donate-hint-t { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.donate-hint-t b { font-size: 13.5px; font-weight: 600; color: var(--t1); }
+.donate-hint-t small { font-size: 12.5px; line-height: 1.55; color: var(--t3); }
+.donate-hint-go { flex-shrink: 0; white-space: nowrap; }
+.donate-hint-x {
+  flex-shrink: 0; border: none; background: none; padding: 4px 2px; cursor: pointer;
+  font-size: 13px; line-height: 1; color: var(--t4);
+}
+.donate-hint-x:hover { color: var(--t1); }
 
 /* ---- 内容区与标题 ---- */
 .content { padding: 22px 32px 60px; }
@@ -8482,6 +8561,13 @@ input::placeholder, textarea::placeholder { color: var(--t3); }
   .badge.b-warn { background: var(--c-orange-dot); }
   .badge.b-run { background: var(--c-blue); }
   .mc-more { width: 30px; height: 30px; border-radius: 50%; background: var(--fill); color: var(--t1); display: flex; align-items: center; justify-content: center; padding: 0; }
+
+  /* 赞赏提示条：手机上按钮单独占一行，避免挤成一团 */
+  .donate-hint { flex-wrap: wrap; align-items: flex-start; padding: 12px 14px; border-radius: var(--r-group); }
+  .donate-hint-ic { margin-top: 1px; }
+  .donate-hint-t { flex: 1 1 0; }
+  .donate-hint-x { order: 1; align-self: flex-start; }
+  .donate-hint-go { order: 2; width: 100%; margin-top: 2px; }
 
   .ov-hero { padding: 16px 18px; margin-bottom: 14px; }
   .ov-kpis { border-top: .5px solid var(--sep); }

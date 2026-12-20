@@ -10,6 +10,7 @@ data/
 
 # 编译后的后端二进制
 backend/encbackup-server
+build/
 encbackup/app/server/encbackup-server
 
 # restic / rclone 第三方二进制（体积大，应从官方下载）

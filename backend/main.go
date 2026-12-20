@@ -885,6 +885,24 @@ func saveConfig() error {
 	return os.WriteFile(p, data, 0o600)
 }
 
+// repoTargetChanged：编辑仓库时，仓库本体所在的位置是否变了。
+// 只看「去哪找这个仓库」的字段；名称、密码这类同一仓库的元数据不算。
+// init 状态只对某一个具体位置成立——位置变了还沿用 Inited，下次备份会跳过 init，
+// 直接拿不存在的仓库去备份。
+func repoTargetChanged(old, nr Repo) bool {
+	norm := func(s string) string { return strings.TrimRight(strings.TrimSpace(s), "/") }
+	return norm(old.URI) != norm(nr.URI) ||
+		norm(old.Cloud) != norm(nr.Cloud) ||
+		norm(old.LocalPath) != norm(nr.LocalPath) ||
+		norm(old.Remote) != norm(nr.Remote) ||
+		norm(old.DavURL) != norm(nr.DavURL) ||
+		strings.TrimSpace(old.DavUser) != strings.TrimSpace(nr.DavUser) ||
+		norm(old.SrvHost) != norm(nr.SrvHost) ||
+		old.SrvPort != nr.SrvPort ||
+		norm(old.SrvShare) != norm(nr.SrvShare) ||
+		norm(old.SrvKeyFile) != norm(nr.SrvKeyFile)
+}
+
 func loadConfig() {
 	startupDataCheck()
 	migrateConfigFile() // 跨多个版本升级时，按顺序把旧数据一次迁到当前 schema
@@ -1190,8 +1208,23 @@ func cloudAuthHint(logText string) string {
 		return "云端网盘接口返回 500，通常是授权失效：到 OpenList 后台重新登录该网盘，再重试"
 	case strings.Contains(logText, "Failed to create file system") && strings.Contains(logText, "no such host"):
 		return "解析不到云端地址：检查网络与 OpenList 是否在运行"
+	case isRepoMissingLog(logText):
+		return repoMissingHint
 	}
 	return ""
+}
+
+// repoMissingHint：云端目录里没有 restic 仓库（找不到仓库标志文件 config）时给用户的话。
+// 这条不是密码/网络/授权问题——是「这个位置没有仓库」，要么目录被清空/改名，要么刚改过
+// 目的地还没重新初始化。
+const repoMissingHint = "云端目录里没有找到仓库（可能目录被清空/改名，或刚改过目的地路径）。请确认目的地目录正确；如果目录确实是空的，重新保存一次这个目的地就会重新初始化"
+
+// isRepoMissingLog：restic 日志里是否出现「仓库不存在」。
+// restic 原文：Fatal: repository does not exist: unable to open config file: <config/> does not exist
+// Is there a repository at the following location? ...
+func isRepoMissingLog(s string) bool {
+	return strings.Contains(s, "repository does not exist") &&
+		strings.Contains(s, "unable to open config file")
 }
 
 // latestTaskLog：某个任务最新一份日志的尾部（失败时用它判断真实根因）
@@ -1602,13 +1635,10 @@ func runTask(t *Task) error {
 		logData, _ := os.ReadFile(ilogPath)
 		logStr := string(logData)
 		ok := ires.Err == nil || strings.Contains(logStr, "config file already exists")
-		cfgMu.Lock()
-		if lr := findRepo(repo.ID); lr != nil {
-			lr.Inited = true
-		}
-		_ = saveConfig()
-		cfgMu.Unlock()
 		if !ok {
+			// ⚠️ init 失败绝不能把 Inited 置成 true：置了下次备份会跳过 init，
+			// 直接拿不存在的仓库跑 backup，报 "repository does not exist: unable to open
+			// config file: <config/> does not exist"，把一个能说清的原因换成看不懂的错。
 			hint := initFailHint(ilogPath)
 			cfgMu.Lock()
 			if lt := findTask(t.ID); lt != nil {
@@ -1621,6 +1651,12 @@ func runTask(t *Task) error {
 			go notifyTaskResult(t.ID)
 			return fmt.Errorf("仓库初始化失败: %s", hint)
 		}
+		cfgMu.Lock()
+		if lr := findRepo(repo.ID); lr != nil {
+			lr.Inited = true
+		}
+		_ = saveConfig()
+		cfgMu.Unlock()
 	}
 
 	// 前置：静默 unlock 清理陈旧锁
@@ -1667,8 +1703,16 @@ func runTask(t *Task) error {
 		lt.LastStatus = "failed"
 		lt.LastMessage = res.Err.Error()
 		// exit status 1 本身没有信息量：从日志里认出「云盘登录失效」这类可操作的根因
-		if h := cloudAuthHint(latestTaskLog(t.ID)); h != "" {
+		logText := latestTaskLog(t.ID)
+		if h := cloudAuthHint(logText); h != "" {
 			lt.LastMessage = h
+		}
+		// 仓库在云端不见了（目录被清空、改名，或目的地指向变了）：把 init 状态作废，
+		// 下次备份前会重新 init，而不是每次复读 repository does not exist
+		if isRepoMissingLog(logText) {
+			if lr := findRepo(t.RepoID); lr != nil {
+				lr.Inited = false
+			}
 		}
 	default:
 		// success 与 partial 共用同一套记账：快照已经生成，统计/保留策略都要照常走
@@ -2378,16 +2422,31 @@ func reposHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if old := findRepo(nr.ID); old != nil {
 			nr = unmaskPassword(nr, old)
-			if old.Inited {
-				// init 结果只有服务端知道，前端编辑请求里没有这个字段。
-				// 不保留的话，「已初始化的仓库」会被当成新仓库，下次建任务时再 init 一次直接失败
+			wasConn := strings.HasSuffix(strings.TrimSpace(old.URI), ":")
+			changed := repoTargetChanged(*old, nr)
+			// 加密方式只能建库时定：密码 → 易用 restic 不支持，易用 → 密码要走
+			// POST /api/repos/{id}/set-password（key add + 删旧钥匙）。
+			// 直接编辑表单改这个字段会让仓库和配置对不上，所以一律沿用服务端记录。
+			nr.NoPassword = old.NoPassword
+			if old.NoPassword {
+				nr.Password = ""
+			}
+			// init 结果只有服务端知道，前端编辑请求里没有这个字段。
+			// 只在「仓库位置没变」时沿用 old.Inited：
+			//   · 不保留 → 已初始化的仓库会被当成新仓库，下次建任务再 init 一次直接失败；
+			//   · 换了目录 / 服务器还照样保留 → 下次备份跳过 init，直接报
+			//     "repository does not exist: unable to open config file"（用户报的就是这个）。
+			if old.Inited && !changed {
 				nr.Inited = true
-				// 加密方式只能建库时定：密码 → 易用 restic 不支持，易用 → 密码要走
-				// POST /api/repos/{id}/set-password（key add + 删旧钥匙）。
-				// 直接编辑表单改这个字段会让仓库和配置对不上，所以一律沿用服务端记录。
-				nr.NoPassword = old.NoPassword
-				if old.NoPassword {
-					nr.Password = ""
+			} else if old.Inited && changed && !isConn && !localHasRepo {
+				nr.Inited = false
+			}
+			// 纯连接改了地址 / 账号：挂在同一 rclone 远端下的子仓库其实也换了地方，init 状态同样作废
+			if wasConn && changed && old.Remote != "" {
+				for i := range cfg.Repos {
+					if cfg.Repos[i].ID != nr.ID && cfg.Repos[i].Remote == old.Remote {
+						cfg.Repos[i].Inited = false
+					}
 				}
 			}
 			*old = nr
@@ -3131,6 +3190,8 @@ func friendlyErr(msg string) string {
 		return "云盘拒绝写入（405），多见于 115 经 OpenList 代理：重启 OpenList 或改用「115 Open」驱动后重试"
 	case strings.Contains(msg, "wrong password") || strings.Contains(msg, "no key found"):
 		return "仓库密码错误，无法连接云端"
+	case strings.Contains(msg, "repository does not exist") || strings.Contains(msg, "<config/> does not exist"):
+		return repoMissingHint
 	case strings.Contains(msg, "already locked"):
 		return "仓库正被另一个任务占用，请稍后重试"
 	case strings.Contains(msg, "unable to create lock"):
