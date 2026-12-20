@@ -13,4 +13,4 @@ desktop_applaunchname=encbackup.main
 os_min_version=1.1.3100
 ctl_stop=true
 checkport=false
-changelog = 0.5.9<br>1. 修复目的地未初始化仍报错<br>2. 修改目的地路径后自动重建仓库<br>3. 新增诊断日志与一键导出<br>4. 备份成功页新增赞赏提示<br>5. 侧边栏新增赞赏按钮
+changelog = 0.5.9<br>1. 修复目的地未初始化仍报错<br>2. 修改目的地路径后自动重建仓库<br>3. 新增诊断日志与一键导出
